@@ -6,7 +6,7 @@ import argparse
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("G", "H"))
+    parser.add_argument("case", choices=("G", "H", "I"))
     parser.add_argument("--device", default="npu:0")
     args = parser.parse_args()
 
@@ -19,6 +19,7 @@ def main():
     from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
         L0_PAIR_CONTROL_TILE,
         L0_PAIR_PANEL_K,
+        L0_QUAD_PANEL_K,
         PreparedMacroTQBMMV2,
     )
 
@@ -33,8 +34,12 @@ def main():
         plan = PreparedMacroTQBMMV2(
             q, w, sx, sw, block_shape=L0_PAIR_CONTROL_TILE, num_stages=2, tile_major_weight=True
         )
-        run = plan if args.case == "G" else plan.bind_l0_pair()
-        dot_k = L0_PAIR_CONTROL_TILE[2] if args.case == "G" else L0_PAIR_PANEL_K
+        if args.case == "I":
+            run, dot_k = plan.bind_l0_quad(), L0_QUAD_PANEL_K
+        elif args.case == "H":
+            run, dot_k = plan.bind_l0_pair(), L0_PAIR_PANEL_K
+        else:
+            run, dot_k = plan, L0_PAIR_CONTROL_TILE[2]
         print(f"case={args.case} shape={(t, g, k, n)} dot_k={dot_k}", flush=True)
         torch.npu.synchronize()
         run()

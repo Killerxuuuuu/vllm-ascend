@@ -175,10 +175,31 @@ def test_l0_panel_ab_cases_flags_and_ratios():
     report = {"T": 8192, "seed": 0, "layout_abcd": {}, "timings": {"graph": {"prequantized": {"median_ms": ms}}}}
     (row,) = runner.layout_comparisons(report)
     assert (row["G_over_H"], row["A_over_H"], row["H_over_B"]) == (8 / 5, 4 / 5, 5 / 2)
+    assert "I_ms" not in row and "--l0-quad" not in command
     shape = (8192, 1, 4096, 1024)
     g, h = (runner.tile_cost(*shape, 128, 128, bk) for bk in (128, 512))
     assert g["tiles"] == h["tiles"] and g["logical_dots"] == h["logical_dots"] * 4
     assert g["input_bytes"] == h["input_bytes"]
+
+
+def test_l0_quad_is_opt_in_for_workers_pmu_and_csv():
+    base = ["--quant-model", ".", "--output", "unused", "--timing-mode", "graph"]
+    profile = ["--profile-metric", "PipeUtilization", "--profile-cases", runner.L0_PAIR_CASE, runner.L0_QUAD_CASE]
+    for invalid in (["--l0-quad"], ["--l0-panel-ab", *profile]):
+        with pytest.raises(SystemExit):
+            runner.parse_args([*base, *invalid])
+    args = runner.parse_args([*base, "--l0-panel-ab", "--l0-quad", *profile])
+    worker = runner.parse_args(runner.worker_command(args, 8192, 0)[3:])
+    assert worker.l0_quad and worker.l0_panel_ab and worker.tile_major_weight
+    assert worker.profile_cases == [runner.L0_PAIR_CASE, runner.L0_QUAD_CASE]
+    ms = dict(zip((*runner.L0_AB_CASES, runner.L0_QUAD_CASE), [4, 2, 8, 5, 3]))
+    report = {"T": 8192, "seed": 0, "layout_abcd": {}, "timings": {"graph": {"prequantized": {"median_ms": ms}}}}
+    (row,) = runner.layout_comparisons(report)
+    assert (row["I_ms"], row["H_over_I"], row["A_over_I"], row["I_over_B"]) == (3, 5 / 3, 4 / 3, 3 / 2)
+    h, i = (runner.tile_cost(8192, 1, 4096, 1024, 128, 128, bk) for bk in (512, 1024))
+    assert h["input_bytes"] == i["input_bytes"] and h["tiles"] == i["tiles"]
+    assert h["logical_dots"] == 2 * i["logical_dots"] == 8 * h["tiles"]
+    assert i["int8_operand_bytes_per_k_step"] == h["int8_operand_bytes_per_k_step"] * 2
 
 
 def test_focus_prefers_observed_pmu_only_counts_one_export(tmp_path):

@@ -20,6 +20,7 @@ LAYOUT_CASES = ("composition", "native_prepacked", "v2", "v2_prepacked")
 MACRO_CASES = ("v2_macro", "v2_macro_prepacked")
 TILE_MAJOR_CASE = "v2_macro_tile_major"
 L0_PAIR_CASE = "v2_macro_l0_pair"
+L0_QUAD_CASE = "v2_macro_l0_quad"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
 
 
@@ -78,6 +79,9 @@ def parse_args(argv=None):
         help="Focused A/B/G/H experiment. G and H share tile-major W, X, scales and output; H submits a K=512 dot.",
     )
     parser.add_argument(
+        "--l0-quad", action="store_true", help="With --l0-panel-ab, also time I: K=1024 on H's buffers."
+    )
+    parser.add_argument(
         "--profile-metric",
         choices=("PipeUtilization", "MemoryAccess", "L2Cache"),
         help="Profile Graph replays instead of timing; requires --layout-abcd --timing-mode graph",
@@ -85,20 +89,24 @@ def parse_args(argv=None):
     parser.add_argument(
         "--profile-cases",
         nargs="+",
-        choices=(*LAYOUT_CASES, *MACRO_CASES, TILE_MAJOR_CASE, L0_PAIR_CASE),
+        choices=(*LAYOUT_CASES, *MACRO_CASES, TILE_MAJOR_CASE, L0_PAIR_CASE, L0_QUAD_CASE),
         help="Default: all enabled layouts in the same worker",
     )
     parser.add_argument("--profile-replays", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.l0_quad and not args.l0_panel_ab:
+        parser.error("--l0-quad requires --l0-panel-ab")
+    if L0_QUAD_CASE in (args.profile_cases or ()) and not args.l0_quad:
+        parser.error(f"{L0_QUAD_CASE} requires --l0-quad")
     if args.l0_panel_ab:
         if args.num_stages != 2 or args.macro_tile or args.layout_abcd or args.tile_major_weight:
             parser.error("--l0-panel-ab is a standalone A/B/G/H mode with fixed macro tiles and stages=2")
         if any(getattr(args, name) != parser.get_default(name) for name in ("block_shape", "panel_k", "programs")):
             parser.error("--l0-panel-ab fixes G/H scheduling; do not supply V2 persistent tuning options")
-        if set(args.profile_cases or ()) - set(L0_AB_CASES):
-            parser.error("--l0-panel-ab only profiles A/B/G/H")
+        if set(args.profile_cases or ()) - {*L0_AB_CASES, L0_QUAD_CASE}:
+            parser.error("--l0-panel-ab only profiles A/B/G/H (and I with --l0-quad)")
         args.layout_abcd = True
         args.tile_major_weight = True
     elif L0_PAIR_CASE in (args.profile_cases or ()):
@@ -188,6 +196,8 @@ def worker_command(args, tokens, seed):
         command.append("--check-only")
     if args.l0_panel_ab:
         command.append("--l0-panel-ab")
+        if args.l0_quad:
+            command.append("--l0-quad")
     elif args.layout_abcd:
         command.append("--layout-abcd")
     if args.macro_tile:
@@ -311,6 +321,7 @@ def worker(args):
     from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
         L0_PAIR_CONTROL_TILE,
         L0_PAIR_PANEL_K,
+        L0_QUAD_PANEL_K,
         PreparedDynamicWoAV2,
         PreparedMacroTQBMMV2,
         PreparedTQBMMV2,
@@ -384,6 +395,15 @@ def worker(args):
                     predicted_g=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE),
                     predicted_h=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_PAIR_PANEL_K),
                 )
+                if args.l0_quad:
+                    prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
+                    layout_metadata.update(
+                        scope="A/B/G/H/I prequantized; G/H/I share input, tile-major snapshot, scales, output and grid",
+                        i_dot_k=L0_QUAD_PANEL_K,
+                        predicted_i=tile_cost(
+                            tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_QUAD_PANEL_K
+                        ),
+                    )
             elif args.macro_tile:
                 macro_shape = (*args.macro_tile, config.block_shape[2])
                 for name, operand in zip(MACRO_CASES, (weight, packed)):
@@ -560,7 +580,7 @@ def layout_comparisons(report):
         ms = domains["prequantized"]["median_ms"]
         if L0_PAIR_CASE in ms:
             a, b, g, h = (ms[name] for name in L0_AB_CASES)
-            yield {
+            row = {
                 "T": report["T"],
                 "seed": report["seed"],
                 "mode": mode,
@@ -572,6 +592,10 @@ def layout_comparisons(report):
                 "A_over_H": a / h,
                 "H_over_B": h / b,
             }
+            if L0_QUAD_CASE in ms:
+                i = ms[L0_QUAD_CASE]
+                row.update(I_ms=i, H_over_I=h / i, A_over_I=a / i, I_over_B=i / b)
+            yield row
             continue
         a, b, c, d = (ms[name] for name in LAYOUT_CASES)
         yield {

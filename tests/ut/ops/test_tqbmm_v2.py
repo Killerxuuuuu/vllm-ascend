@@ -110,7 +110,13 @@ def load_kernels(language):
 
 @pytest.mark.parametrize(
     "shape,bk",
-    [((128, 1, 256, 256), 64), ((131, 2, 129, 133), 64), ((7, 1, 4096, 35), 64), ((131, 2, 1024, 133), 512)],
+    [
+        ((128, 1, 256, 256), 64),
+        ((131, 2, 129, 133), 64),
+        ((7, 1, 4096, 35), 64),
+        ((131, 2, 1024, 133), 512),
+        ((3, 2, 2048, 35), 1024),
+    ],
 )
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("tile_major", [False, True])
@@ -470,15 +476,25 @@ def test_l0_pair_shares_every_buffer_and_grid_but_changes_dot(host, monkeypatch)
     opts = dict(block_shape=(128, 128, 128), num_stages=2)
     plan = module.PreparedMacroTQBMMV2(x, w, sx, sw, tile_major_weight=True, **opts)
     h = plan.bind_l0_pair()
+    i = plan.bind_l0_quad()
     assert not backend.launches
-    assert plan() is h() is plan.output
-    (grid_g, args_g, g_opts), (grid_h, args_h, h_opts) = backend.launches
-    assert grid_g == grid_h and args_g == args_h and args_h[1] is packed
+    assert plan() is h() is i() is plan.output
+    (grid_g, args_g, g_opts), (grid_h, args_h, h_opts), (grid_i, args_i, i_opts) = backend.launches
+    assert grid_g == grid_h == grid_i and args_g == args_h == args_i and args_h[1] is packed
     assert g_opts["BK"] == 128 and h_opts == g_opts | {"BK": 512}
+    assert i_opts == h_opts | {"BK": 1024}
     with pytest.raises(ValueError, match="tile-major"):
         module.PreparedMacroTQBMMV2(x, w, sx, sw, **opts).bind_l0_pair()
     with pytest.raises(ValueError, match="divisible"):
         module.PreparedMacroTQBMMV2(*host_stubs.inputs(backend), tile_major_weight=True, **opts).bind_l0_pair()
+
+    k = 1536  # A valid H input must not be silently accepted by I.
+    x, w = backend.tensor((t, g, k), "i8"), backend.tensor((g, k, n), "i8")
+    packed = backend.tensor((g, 1, k, n), "i8")
+    plan = module.PreparedMacroTQBMMV2(x, w, sx, sw, tile_major_weight=True, **opts)
+    assert callable(plan.bind_l0_pair())
+    with pytest.raises(ValueError, match="divisible by 1024"):
+        plan.bind_l0_quad()
 
 
 @pytest.mark.parametrize("n", [1, 32, 64, 69])

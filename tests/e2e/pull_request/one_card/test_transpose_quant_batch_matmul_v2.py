@@ -44,6 +44,15 @@ def test_v2_native_layout_abcd_graph():
 
 @pytest.mark.parametrize("t,g,k,n", [(128, 1, 4096, 256), (129, 2, 1024, 133)])
 def test_macro_l0_pair_exact_and_changed_replay(t, g, k, n):
+    _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_l0_pair)
+
+
+@pytest.mark.parametrize("t,g,k,n", [(128, 1, 4096, 256), (129, 2, 1024, 133)])
+def test_macro_l0_quad_exact_and_changed_replay(t, g, k, n):
+    _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_l0_quad)
+
+
+def _check_macro_panel_replay(t, g, k, n, bind):
     gen = torch.Generator().manual_seed(31)
     x = torch.randint(-128, 128, (t, g, k), dtype=torch.int8, generator=gen)
     w = torch.randint(-128, 128, (g, n, k), dtype=torch.int8, generator=gen)
@@ -60,11 +69,11 @@ def test_macro_l0_pair_exact_and_changed_replay(t, g, k, n):
         num_stages=2,
         tile_major_weight=True,
     )
-    h = plan.bind_l0_pair()
-    torch.testing.assert_close(h().cpu(), golden, rtol=0, atol=0)
+    run = bind(plan)
+    torch.testing.assert_close(run().cpu(), golden, rtol=0, atol=0)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        out = h()
+        out = run()
     q.zero_()
     graph.replay()
     torch.testing.assert_close(out.cpu(), torch.zeros_like(golden), rtol=0, atol=0)

@@ -387,3 +387,37 @@ done
 看下一块的 L1→L0 LOAD 是否在当前 MMAD **结束前**开始，结合目标缓冲地址和成对 SET/WAIT 确认依赖。
 按相同 K 工作量比较等待时间和 MMAD 占比，不要比较两张图上单条指令的宽度。
 如果 H 更快但没有新的重叠，记录性能收益，不把收益归因于 L0 双缓冲。
+
+## I：验证把 H 的 dot K 从 512 加宽到 1024 是否值得
+
+在 `--l0-panel-ab` 上增加 `--l0-quad` 才启用 I。G/H/I 共用一个 plan、同一份 tile-major 权重和输出；
+不改变 128×128 输出分块、grid、stages=2、INT32 累加或缩放顺序。I 仅接受 K 为 1024 的倍数。
+K=4096 时，每个输出 tile 的源码 dot 从 8 次降到 4 次，相邻 dot 的边界从 7 处降到 3 处。
+这是减少跨 dot 同步的实验，并不意味着少做一半矩阵乘，或硬件 WAIT 自动减半。
+逻辑输入字节总量不变，每步两个 INT8 操作数合计从 128 KiB 增至 256 KiB；这是操作数大小，不是 UB 分配量。
+
+在未启动服务、未开启 profiler 的 A3 容器 Bash 中执行：
+
+```bash
+(
+  set -eu
+  cd /home/x50063292/vllm-ascend
+  MODEL=/mnt/share/outputs/dsv4-0731-w8a8-int8-with-wo-20261103-024433
+  test -r "$MODEL/config.json" || { echo "找不到 $MODEL/config.json"; exit 1; }
+  RUN=$(mktemp -d /home/x50063292/tqbmm-hi.XXXXXX)
+  echo "输出：$RUN"
+  timeout -k 15s 10m python -m pytest -qx tests/e2e/pull_request/one_card/test_transpose_quant_batch_matmul_v2.py \
+    -k 'l0_pair or l0_quad'
+  python -u benchmark_tqbmm_v2.py --l0-panel-ab --l0-quad --quant-model "$MODEL" \
+    --device npu:0 --layer 0 --tp-size 8 --tp-rank 0 --tokens 8192 --seeds 0 1 \
+    --timing-mode graph --graph-batch-size 4 --warmup 10 --iterations 60 --repeats 10 --timeout 1800 \
+    --output "$RUN/time"
+  cat "$RUN/time/layout_comparison.csv"
+)
+```
+
+10 轮覆盖 A/B/G/H/I 全部五个计时位置各两次。每个 seed 须先通过严格数值和改变输入的回放检查。
+分别看 `H_over_I`（I 是否优于 H）、`A_over_I`（I 是否超过拼接），大于 1 才是 I 更快；
+`I_over_B` 越接近 1 表示与原生预打包参考耗时越接近。若 I 编译或数值失败，不回退到 H 冒充 I。
+可选机制验证：上节模拟命令中的 `for CASE in G H` 改为 `for CASE in H I`，使用新的输出目录。
+同一 core、稳态下按相同 K 工作量比较累计 Cube 等待和 MMAD 占比，排除 tile 结束的 FIXP 等待。

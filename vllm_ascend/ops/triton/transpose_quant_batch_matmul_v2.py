@@ -22,6 +22,7 @@ GROUP_SIZE_M = 4
 # 32-KiB half of each L0 operand buffer holds 256 K elements per row.
 L0_PAIR_CONTROL_TILE = (128, 128, 128)
 L0_PAIR_PANEL_K = 512
+L0_QUAD_PANEL_K = 1024
 
 
 @triton.jit
@@ -464,12 +465,19 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         serialize calls and consume/snapshot it before launching either again.
         Physical overlap is determined by the installed backend, not by Triton.
         """
+        return self._bind_l0_panel(L0_PAIR_PANEL_K)
+
+    def bind_l0_quad(self):
+        """I: same plan/output as H, one K=1024 source dot; no fallback or extra packing."""
+        return self._bind_l0_panel(L0_QUAD_PANEL_K)
+
+    def _bind_l0_panel(self, panel_k):
         if not self._tile_major_weight or self._block_shape != L0_PAIR_CONTROL_TILE or self._num_stages != 2:
-            raise ValueError("L0 pair requires the tile-major 128x128x128, stages=2 control")
+            raise ValueError("L0 panel requires the tile-major 128x128x128, stages=2 control")
         inner = self._arguments[0].shape[-1]
-        if inner % L0_PAIR_PANEL_K:
-            raise ValueError(f"L0 pair requires K divisible by {L0_PAIR_PANEL_K}")
-        return lambda: self._run_macro(L0_PAIR_PANEL_K)
+        if inner % panel_k:
+            raise ValueError(f"L0 panel requires K divisible by {panel_k}")
+        return lambda: self._run_macro(panel_k)
 
     def __call__(self):
         return self._run_macro(self._block_shape[2])
