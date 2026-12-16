@@ -373,7 +373,10 @@ def _transpose_quant_batch_matmul_v2_kernel_macro(
         # one W panel, request its successor before consuming it, then drain.
         # The backend owns physical scheduling; this requests, not forces, overlap.
         w_current = tl.load(b0)
-        for step in range(K // BK - 1):
+        # Do not carry a CBUF tile through scf.for: BiSheng lowers the
+        # incoming and yielded W to different memref ranks. For Wo_a this
+        # expands three lookahead steps (K=4096, BK=1024), then the drain.
+        for step in tl.static_range(K // BK - 1):
             ap = tl.advance(a0, (0, step * BK))
             if T % BM == 0:
                 a = tl.load(ap)

@@ -124,7 +124,15 @@ def test_macro_addresses_traffic_and_integer_golden(shape, bk, packed, tile_majo
     _check_macro_kernel(shape, bk, packed, tile_major)
 
 
-@pytest.mark.parametrize("k", [1024, 3072, 4096])
+def test_w_lookahead_does_not_carry_cbuf_through_runtime_loop():
+    kernel = next(n for n in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+                  if isinstance(n, ast.FunctionDef) and n.name == "_transpose_quant_batch_matmul_v2_kernel_macro")
+    branch = next(n for n in kernel.body if isinstance(n, ast.If) and ast.unparse(n.test) == "W_LOOKAHEAD")
+    loop, = (n for n in branch.body if isinstance(n, ast.For))
+    assert ast.unparse(loop.iter) == "tl.static_range(K // BK - 1)"
+
+
+@pytest.mark.parametrize("k", [1024, 2048, 3072, 4096])
 def test_w_lookahead_loads_each_panel_once_and_drains(k):
     _check_macro_kernel((3, 2, k, 35), 1024, False, True, True)
 
