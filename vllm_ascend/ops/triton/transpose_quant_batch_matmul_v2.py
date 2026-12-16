@@ -426,6 +426,74 @@ def _transpose_quant_batch_matmul_v2_kernel_macro(
         tl.store(address, result.to(y_ptr.dtype.element_ty), mask=(rows[:, None] < T) & (cols[None, :] < N))
 
 
+@triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    PANEL_NK: tl.constexpr, RAW_INT: tl.constexpr, DIRECT: tl.constexpr,
+):
+    # Keep I/J unchanged, including their JIT signature. Probes use I's dot size.
+    pid = tl.program_id(0)
+    group = tl.program_id(1).to(tl.int64)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    m0 = (pid // nt) * BM
+    n0 = (pid % nt) * BN
+    a0 = tl.make_block_ptr(x_ptr + group * SXG, (T, K), (SXT, SXK), (m0, 0), (BM, BK), (1, 0))
+    panel = w_ptr + (group * nt + pid % nt) * K * BN
+    if PANEL_NK:
+        # Flatten [K/BK, BN, BK] into rows, with BK consecutive bytes per row.
+        b0 = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (0, 0), (BN, BK), (1, 0))
+    else:
+        b0 = tl.make_block_ptr(panel, (K, BN), (BN, 1), (0, 0), (BK, BN), (1, 0))
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for step in range(K // BK):
+        ap = tl.advance(a0, (0, step * BK))
+        if T % BM == 0:
+            a = tl.load(ap)
+        else:
+            a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+        # K is divisible by BK, and W was zero-padded in N before packing.
+        if PANEL_NK:
+            b = tl.trans(tl.load(tl.advance(b0, (step * BN, 0))))
+        else:
+            b = tl.load(tl.advance(b0, (step * BK, 0)))
+        acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+
+    cols = n0.to(tl.int64) + tl.arange(0, BN)
+    if RAW_INT:
+        rows = m0.to(tl.int64) + tl.arange(0, BM)
+        out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
+        tl.store(out, acc, mask=(rows[:, None] < T) & (cols[None, :] < N))
+    else:
+        sw = tl.load(sw_ptr + group * SSWG + cols * SSWN, mask=cols < N, other=0)
+        if DIRECT:
+            rows = m0.to(tl.int64) + tl.arange(0, BM)
+            sx = tl.load(sx_ptr + rows * SSXT + group * SSXG, mask=rows < T, other=0)
+            result = (acc.to(tl.float32) * sw[None, :]) * sx[:, None]
+            out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
+            tl.store(out, result.to(y_ptr.dtype.element_ty), mask=(rows[:, None] < T) & (cols[None, :] < N))
+        else:
+            half_m: tl.constexpr = BM // 2
+            for part in tl.static_range(2):
+                rows = m0.to(tl.int64) + part * half_m + tl.arange(0, half_m)
+                sx = tl.load(sx_ptr + rows * SSXT + group * SSXG, mask=rows < T, other=0)
+                sub = extract_slice(acc, (part * half_m, 0), (half_m, BN), (1, 1))
+                result = (sub.to(tl.float32) * sw[None, :]) * sx[:, None]
+                out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
+                tl.store(out, result.to(y_ptr.dtype.element_ty), mask=(rows[:, None] < T) & (cols[None, :] < N))
+
+
+def _pack_nk_panels(packed, bk):
+    """Reorder an already padded [G, Nt, K, BN] snapshot once, outside capture."""
+    groups, nt, inner, bn = packed.shape
+    if inner % bk:
+        raise ValueError("K must contain whole panels")
+    return packed.reshape(groups, nt, inner // bk, bk, bn).swapaxes(-1, -2).contiguous()
+
+
 def _pack_macro_weight(weight, bn):
     """Snapshot logical INT8 W[G,K,N] as contiguous [G,ceil(N/BN),K,BN] panels."""
     groups, inner, columns = weight.shape
@@ -499,6 +567,37 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
     def bind_w_lookahead(self):
         """J: I's buffers and dot size, one panel of W lookahead."""
         return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
+
+    def bind_structure_probe(self, variant):
+        """P1: unscaled INT32. K: NK panels. N: whole-tile epilogue. KN: both."""
+        if variant not in ("P1", "K", "N", "KN"):
+            raise ValueError("Unknown macro structure probe")
+        self.bind_l0_quad()  # Same layout, block-size and divisibility guards as I.
+        x, packed, sx, sw, output, t, g, k, n, *strides = self._arguments
+        bk = L0_QUAD_PANEL_K
+        bm, bn, _ = self._block_shape
+        if not k or not t:
+            raise ValueError("Structure probes require nonempty T and K")
+        panel_nk = variant in ("K", "KN")
+        if panel_nk:
+            packed = _pack_nk_panels(packed, bk)
+        raw = variant == "P1"
+        if raw:
+            output = torch.empty((t, g, n), device=x.device, dtype=torch.int32)
+        if any(torch_npu.get_npu_format(buf) not in (0, 2) for buf in (packed, output)):
+            raise ValueError("Structure probes require ND storage")
+        # Drop logical W strides; only the static packed layout is addressed.
+        arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
+        direct = variant in ("N", "KN")
+
+        def run():
+            _transpose_quant_batch_matmul_v2_kernel_macro_probe[self._grid](
+                *arguments, BM=bm, BN=bn, BK=bk, PANEL_NK=panel_nk, RAW_INT=raw, DIRECT=direct,
+                num_stages=self._num_stages,
+            )
+            return output
+
+        return run
 
     def _bind_l0_panel(self, panel_k, w_lookahead=False):
         if not self._tile_major_weight or self._block_shape != L0_PAIR_CONTROL_TILE or self._num_stages != 2:

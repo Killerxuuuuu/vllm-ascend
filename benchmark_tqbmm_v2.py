@@ -16,7 +16,7 @@ from statistics import median
 from unittest.mock import patch
 
 from tools.dsv4_a3_wo.runtime_options import internal_format_enabled
-from tools.dsv4_a3_wo.tune_tqbmm import run_worker, write_json
+from tools.dsv4_a3_wo.tune_tqbmm import WorkerFailure, run_worker, write_json
 
 ROOT = Path(__file__).resolve().parent
 LAYOUT_CASES = ("composition", "native_prepacked", "v2", "v2_prepacked")
@@ -26,6 +26,8 @@ L0_PAIR_CASE = "v2_macro_l0_pair"
 L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
+STRUCTURE_CASES = ("P1", "P0", "K", "N-off", "KN-off", "N-on", "KN-on")
+RAW_CASES = ("P0", "P1")
 
 
 def v1_options():
@@ -64,6 +66,10 @@ def parse_args(argv=None):
     parser.add_argument("--timing-mode", choices=["eager", "graph", "both"], default="both")
     parser.add_argument("--timeout", type=int, default=900, help="Timeout per fresh T/seed process, seconds")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
+        help="Isolated A/B/I + one probe per worker. P0/P1 raw INT32, K transposed panels, N direct store, KN both.",
+    )
     parser.add_argument("--layout-abcd", action="store_true", help="G=1 prequantized native/layout comparison, no V1")
     parser.add_argument(
         "--macro-tile",
@@ -102,6 +108,14 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.structure_cases:
+        if args.worker and len(args.structure_cases) != 1:
+            parser.error("Each worker must have exactly one structure case")
+        if any((args.l0_panel_ab, args.l0_quad, args.w_lookahead, args.macro_bind_off,
+                args.profile_cases, args.layout_abcd, args.macro_tile, args.tile_major_weight)):
+            parser.error("--structure-cases manages its own controls, binding and profiling targets")
+        args.structure_cases = list(dict.fromkeys(args.structure_cases))
+        args.l0_panel_ab = args.macro_bind_off = True
     if args.macro_bind_off and not args.l0_panel_ab:
         parser.error("--macro-bind-off requires --l0-panel-ab")
     if args.w_lookahead and not args.l0_quad:
@@ -158,7 +172,7 @@ def parse_args(argv=None):
     return args
 
 
-def worker_command(args, tokens, seed):
+def worker_command(args, tokens, seed, structure_case=None):
     command = [
         sys.executable,
         "-u",
@@ -206,7 +220,9 @@ def worker_command(args, tokens, seed):
         )
     if args.check_only:
         command.append("--check-only")
-    if args.l0_panel_ab:
+    if args.structure_cases:
+        command.extend(["--structure-cases", structure_case or args.structure_cases[0]])
+    elif args.l0_panel_ab:
         command.append("--l0-panel-ab")
         if args.l0_quad:
             command.append("--l0-quad")
@@ -277,9 +293,10 @@ def layout_cases(q, weight, sx, sw, dtype, config, reference, native, prepare, *
     return cases, packed
 
 
-def check_layout_graphs(torch, functions, q, *, original_cpu=None):
+def check_layout_graphs(torch, functions, q, *, original_cpu=None, golden_cpu=None):
     """Replay on the NPU, but keep validation buffers and reductions off the device."""
-    golden_cpu = functions["composition"]().cpu()
+    if golden_cpu is None:
+        golden_cpu = functions["composition"]().cpu()
     if not golden_cpu.any().item():
         raise ValueError("Changed-input gate needs a nonzero reference")
     zero_cpu = torch.zeros_like(golden_cpu)
@@ -401,16 +418,36 @@ def worker(args):
                     output_dtype=output_dtype,
                     tile_major_weight=True,
                 )
-                prequantized[TILE_MAJOR_CASE] = g_plan
-                prequantized[L0_PAIR_CASE] = g_plan.bind_l0_pair()
-                layout_metadata.update(
-                    scope="A/B/G/H prequantized; G/H share input, tile-major snapshot, scales, output and grid",
-                    macro_control_shape=L0_PAIR_CONTROL_TILE,
-                    h_dot_k=L0_PAIR_PANEL_K,
-                    num_stages=2,
-                    predicted_g=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE),
-                    predicted_h=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_PAIR_PANEL_K),
-                )
+                if args.structure_cases:
+                    probe = args.structure_cases[0]
+                    prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
+                    target = "native_raw_int32" if probe == "P0" else "v2_probe_" + probe
+                    if probe == "P0":
+                        q2, w2 = q[:, 0], packed[0]
+                        unit_scale = torch.ones(columns, dtype=torch.float32, device=q.device)
+
+                        def candidate():
+                            return torch_npu.npu_quant_matmul(q2, w2, unit_scale, output_dtype=torch.int32).unsqueeze(1)
+                    else:
+                        candidate = g_plan.bind_structure_probe(probe.split("-")[0])
+                    if probe not in RAW_CASES:
+                        prequantized[target] = candidate
+                    layout_metadata.update(
+                        scope="A/B/I + isolated probe; I bind-off, prepack excluded",
+                        probe=probe, target=target, probe_dtype="int32" if probe in RAW_CASES else "bfloat16",
+                        macro_control_shape=L0_PAIR_CONTROL_TILE, dot_k=L0_QUAD_PANEL_K, num_stages=2,
+                    )
+                else:
+                    prequantized[TILE_MAJOR_CASE] = g_plan
+                    prequantized[L0_PAIR_CASE] = g_plan.bind_l0_pair()
+                    layout_metadata.update(
+                        scope="A/B/G/H prequantized; G/H share input, tile-major snapshot, scales, output and grid",
+                        macro_control_shape=L0_PAIR_CONTROL_TILE,
+                        h_dot_k=L0_PAIR_PANEL_K,
+                        num_stages=2,
+                        predicted_g=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE),
+                        predicted_h=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_PAIR_PANEL_K),
+                    )
                 if args.l0_quad:
                     prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
                     layout_metadata.update(
@@ -479,6 +516,11 @@ def worker(args):
         for domain, functions in domains.items():
             expected = functions["composition"]()
             for name, function in functions.items():
+                print(f"Strict check begin: {domain}/{name}", flush=True)
+                if args.structure_cases and name == target:
+                    # I and the probe write the same output. A missed store must
+                    # not inherit a correct result from I during the first check.
+                    g_plan.output.fill_(float("nan"))
                 actual = function()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=False)
                 correctness[f"{domain}/{name}"] = error_metrics(actual, expected)
@@ -500,6 +542,16 @@ def worker(args):
         # Dynamic bindings must read changed data, not cached activation ptrs.
         if args.layout_abcd:
             check_layout_graphs(torch, prequantized, q, original_cpu=q_cpu)
+        if args.structure_cases and probe in RAW_CASES:
+            # Independent of P0 support. Integer products and sums for K=4096
+            # are exact in CPU FP64. Do not apply BF16 scales or relax tolerances.
+            print(f"Strict check begin: raw_int32/{target}", flush=True)
+            raw_cpu = (q_cpu[:, 0].double() @ w_cpu[0].double()).to(torch.int32).unsqueeze(1)
+            raw_functions = {target: candidate}
+            torch.testing.assert_close(candidate().cpu(), raw_cpu, atol=0, rtol=0)
+            check_layout_graphs(torch, raw_functions, q, original_cpu=q_cpu, golden_cpu=raw_cpu)
+            correctness[f"raw_int32/{target}"] = {"max_abs": 0}
+            print(f"Strict check passed: raw_int32/{target}", flush=True)
         for name, function in dynamic.items():
             function()
             torch.npu.synchronize()
@@ -523,16 +575,27 @@ def worker(args):
             from profile_tqbmm import capture_layout_graph
 
             expected = prequantized["composition"]()
-            for name in dict.fromkeys(args.profile_cases or prequantized):
-                case_dir = args.output / f"T{tokens}-seed{args.seeds[0]}" / name
+            selected = args.profile_cases or prequantized
+            if args.structure_cases:
+                selected = ("native_prepacked", L0_QUAD_CASE, target)
+            profile_root = args.output / probe if args.structure_cases else args.output
+            for name in dict.fromkeys(selected):
+                case_dir = profile_root / f"T{tokens}-seed{args.seeds[0]}" / name
+                raw_case = args.structure_cases and probe in RAW_CASES and name == target
                 profiles[name] = capture_layout_graph(
-                    torch, torch_npu.profiler, prequantized[name], expected, name, case_dir, args
+                    torch, torch_npu.profiler, candidate if raw_case else prequantized[name],
+                    raw_cpu.to(q.device) if raw_case else expected, name, case_dir, args
                 )
         elif not args.check_only:
             modes = ("eager", "graph") if args.timing_mode == "both" else (args.timing_mode,)
             for mode in modes:
                 args.current_mode = mode
-                timings[mode] = {domain: measure(functions, args, elapsed_ms) for domain, functions in domains.items()}
+                if args.structure_cases and probe in RAW_CASES:
+                    measured = measure({**prequantized, target: candidate}, args, elapsed_ms)
+                    raw = {key: {target: values.pop(target)} for key, values in measured.items()}
+                    timings[mode] = {"prequantized": measured, "raw_int32": raw}
+                else:
+                    timings[mode] = {domain: measure(functions, args, elapsed_ms) for domain, functions in domains.items()}
         return {
             "v2_experiment": "passed",
             "T": tokens,
@@ -576,6 +639,13 @@ def timing_rows(report):
         for domain, measurements in domains.items():
             durations = measurements["median_ms"]
             for name, duration in durations.items():
+                if domain == "raw_int32":
+                    yield {
+                        "T": report["T"], "seed": report["seed"], "mode": mode, "domain": domain,
+                        "implementation": name, "median_ms": duration, "speedup_vs_composition": None,
+                        "time_over_native_prepacked": None,
+                    }
+                    continue
                 yield {
                     "T": report["T"],
                     "seed": report["seed"],
@@ -597,6 +667,19 @@ def layout_comparisons(report):
         return
     for mode, domains in report["timings"].items():
         ms = domains["prequantized"]["median_ms"]
+        if "probe" in report["layout_abcd"]:
+            probe = report["layout_abcd"]["probe"]
+            raw = probe in RAW_CASES
+            target = report["layout_abcd"]["target"]
+            duration = domains["raw_int32" if raw else "prequantized"]["median_ms"][target]
+            a, b, i = ms["composition"], ms["native_prepacked"], ms[L0_QUAD_CASE]
+            yield {
+                "T": report["T"], "seed": report["seed"], "mode": mode, "probe": probe,
+                "dtype": report["layout_abcd"]["probe_dtype"], "A_ms": a, "B_ms": b, "I_ms": i,
+                "probe_ms": duration, "I_over_probe": None if raw else i / duration,
+                "A_over_probe": None if raw else a / duration,
+            }
+            continue
         if L0_PAIR_CASE in ms:
             a, b, g, h = (ms[name] for name in L0_AB_CASES)
             row = {
@@ -659,21 +742,29 @@ def layout_comparisons(report):
 
 
 def bindoff_worker(args):
-    """Apply the server's validated compiler workaround only inside this diagnostic worker."""
+    """Keep I bind-off; opt in to auto-binding only for the explicit N-on/KN-on probe."""
     original = subprocess.run
     calls = []
+    seen = set()
+    probe = args.structure_cases[0] if args.structure_cases else None
 
     def run(*pos, **kw):
         cmd = pos[0] if pos else kw.get("args")
         if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name == "bishengir-compile":
             ir = [Path(s) for s in cmd if str(s).endswith(".mlir")]
-            if any("_transpose_quant_batch_matmul_v2_kernel_macro" in p.read_text(encoding="utf-8") for p in ir):
+            source = "\n".join(p.read_text(encoding="utf-8") for p in ir)
+            if "_transpose_quant_batch_matmul_v2_kernel_macro" in source:
+                is_probe = "_transpose_quant_batch_matmul_v2_kernel_macro_probe" in source
+                enabled = is_probe and probe in ("N-on", "KN-on")
+                kind = "probe" if is_probe else "control"
+                seen.add(kind)
                 prefix = "--enable-auto-bind-sub-block="
-                if not any(str(s).startswith(prefix) for s in cmd):
+                if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe == "P1"):
                     raise RuntimeError("Missing macro sub-block compiler flag")
-                cmd = [prefix + "False" if str(s).startswith(prefix) else s for s in cmd]
+                cmd = [prefix + str(enabled) if str(s).startswith(prefix) else s for s in cmd]
                 calls.append([str(s) for s in cmd])
-                print("[macro JIT] --enable-auto-bind-sub-block=False", flush=True)
+                flag = next((s for s in cmd if str(s).startswith(prefix)), "no sub-block flag")
+                print(f"[macro JIT] {kind}: {flag}", flush=True)
                 if pos:
                     pos = (cmd, *pos[1:])
                 else:
@@ -684,9 +775,11 @@ def bindoff_worker(args):
     with tempfile.TemporaryDirectory(prefix="macro-jit-", dir=args.output) as cache:
         with patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}), patch.object(subprocess, "run", run):
             report = worker(args)
-    if not calls:
+    if "control" not in seen:
         raise RuntimeError("No bind-off macro compile observed")
-    report["macro_bindoff_compiles"] = calls
+    if probe and probe != "P0" and "probe" not in seen:
+        raise RuntimeError("No structure probe compilation observed")
+    report["structure_compiles" if probe else "macro_bindoff_compiles"] = calls
     return report
 
 
@@ -695,7 +788,10 @@ def main(argv=None):
     if args.worker:
         print(json.dumps(bindoff_worker(args) if args.macro_bind_off else worker(args), indent=2, allow_nan=False))
         return
-    commands = [worker_command(args, tokens, seed) for tokens in args.tokens for seed in args.seeds]
+    commands = [
+        worker_command(args, tokens, seed, case)
+        for case in args.structure_cases or [None] for tokens in args.tokens for seed in args.seeds
+    ]
     if args.dry_run:
         print(json.dumps({"commands": commands, "source_sha256": source_hashes()}, indent=2))
         return
@@ -708,8 +804,25 @@ def main(argv=None):
     try:
         for index, command in enumerate(commands):
             print(f"[{index + 1}/{len(commands)}] {command}", flush=True)
-            report = run_worker(command, args.output / "logs" / f"case-{index:03}.log", args.timeout, "v2_experiment")
+            log = args.output / "logs" / f"case-{index:03}.log"
+            try:
+                report = run_worker(command, log, args.timeout, "v2_experiment")
+            except WorkerFailure as exc:
+                if not args.structure_cases or exc.kind in ("device_error", "timeout"):
+                    raise
+                case = command[command.index("--structure-cases") + 1]
+                payload.setdefault("failures", []).append({
+                    "index": index, "probe": case, "kind": exc.kind, "log": str(log),
+                    "T": int(command[command.index("--tokens") + 1]),
+                    "seed": int(command[command.index("--seeds") + 1]),
+                })
+                write_json(args.output / "results.json", payload)
+                print(f"FAILED {case}: {exc.kind}; {log}", flush=True)
+                continue
             payload["reports"].append(report)
+            if args.structure_cases:
+                for row in layout_comparisons(report):
+                    print("RESULT", json.dumps(row, allow_nan=False), flush=True)
             write_json(args.output / "results.json", payload)
         for filename, extract in (("timings.csv", timing_rows), ("layout_comparison.csv", layout_comparisons)):
             rows = [row for report in payload["reports"] for row in extract(report)]
@@ -718,13 +831,15 @@ def main(argv=None):
                     writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
                     writer.writeheader()
                     writer.writerows(rows)
-        payload["run_status"] = "completed"
+        payload["run_status"] = "partial_failure" if payload.get("failures") else "completed"
     except BaseException as error:
         payload.update(run_status="failed", error=str(error))
         raise
     finally:
         write_json(args.output / "results.json", payload)
         print(args.output / "results.json", flush=True)
+    if payload.get("failures"):
+        raise SystemExit("Some structure probes failed; successful results retained. See results.json.")
 
 
 if __name__ == "__main__":

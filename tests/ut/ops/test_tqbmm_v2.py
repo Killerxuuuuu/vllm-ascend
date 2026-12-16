@@ -137,7 +137,13 @@ def test_w_lookahead_loads_each_panel_once_and_drains(k):
     _check_macro_kernel((3, 2, k, 35), 1024, False, True, True)
 
 
-def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False):
+@pytest.mark.parametrize("shape", [(128, 1, 4096, 128), (7, 2, 2048, 133)])
+@pytest.mark.parametrize("probe", ["K", "N", "KN", "P1"])
+def test_macro_structure_probe_exact_storage_and_traffic(shape, probe):
+    _check_macro_kernel(shape, 1024, False, True, probe=probe)
+
+
+def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None):
     t, g, k, n = shape
     bm = bn = 128
     rng = np.random.default_rng(17)
@@ -151,9 +157,13 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False):
         nt = Language.cdiv(n, bn)
         # Independent physical layout oracle, including N padding in the last panel.
         w_buf = np.pad(w, ((0, 0), (0, 0), (0, nt * bn - n))).reshape(g, k, nt, bn).swapaxes(1, 2).copy(order="C")
+        if probe in ("K", "KN"):
+            w_buf = w_buf.reshape(g, nt, k // bk, bk, bn).swapaxes(-1, -2).copy(order="C")
     sx = rng.random((t, g), dtype=np.float32)
     sw = rng.random((g, n), dtype=np.float32)
     y = np.full((t, g, n), np.nan, dtype=np.float32)
+    if probe == "P1":
+        y = np.zeros((t, g, n), dtype=np.int32)
     reads = {"x": 0, "w": 0}
     writes = np.zeros(y.size, dtype=np.int32)
 
@@ -191,10 +201,19 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False):
     mt, nt = Language.cdiv(t, bm), Language.cdiv(n, bn)
     for group in range(g):
         for pid in range(mt * nt):
-            kernel = load_kernel_namespace(BlockLanguage(pid, group))["_transpose_quant_batch_matmul_v2_kernel_macro"]
-            kernel(*pointers, t, g, k, n, *strides, bm, bn, bk, tile_major, w_lookahead)
+            kernels = load_kernel_namespace(BlockLanguage(pid, group))
+            if probe:
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe"](
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk,
+                    probe in ("K", "KN"), probe == "P1", probe in ("N", "KN"),
+                )
+            else:
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro"](
+                    *pointers, t, g, k, n, *strides, bm, bn, bk, tile_major, w_lookahead
+                )
     golden = np.einsum("tgk,gkn->tgn", x.astype(np.int64), w.astype(np.int64))
-    np.testing.assert_array_equal(y, (golden.astype(np.float32) * sw[None]) * sx[:, :, None])
+    expected = golden if probe == "P1" else (golden.astype(np.float32) * sw[None]) * sx[:, :, None]
+    np.testing.assert_array_equal(y, expected)
     np.testing.assert_array_equal(writes, 1)
     assert reads == {"x": x.size * nt, "w": (w_buf.size if tile_major else w.size) * mt}
 
@@ -427,6 +446,7 @@ def v2_host(host):
                 "_v2_programs",
                 "_launch_v2",
                 "_pack_macro_weight",
+                "_pack_nk_panels",
                 "transpose_quant_batch_matmul_v2",
             )
         )
@@ -541,6 +561,22 @@ def test_macro_pack_matches_physical_panels(host, n, transposed):
         valid = min(bn, n - panel * bn)
         np.testing.assert_array_equal(packed[:, panel, :, :valid], w[:, :, panel * bn : panel * bn + valid])
         assert not packed[:, panel, :, valid:].any()
+
+
+def test_pack_nk_panels(host):
+    module, _ = v2_host(host)
+
+    class HostArray(np.ndarray):
+        def contiguous(self):
+            return np.ascontiguousarray(self)
+
+    panels = np.arange(2 * 3 * 128 * 32).reshape(2, 3, 128, 32).view(HostArray)
+    with pytest.raises(ValueError, match="whole panels"):
+        module._pack_nk_panels(panels, 33)
+    packed = module._pack_nk_panels(panels, 64)
+    assert packed.shape == (2, 3, 2, 32, 64) and packed.flags.c_contiguous
+    for panel in range(2):
+        np.testing.assert_array_equal(packed[:, :, panel], panels[:, :, panel * 64 : (panel + 1) * 64].swapaxes(2, 3))
 
 
 def test_fixed_and_dynamic_v2_contracts(host):

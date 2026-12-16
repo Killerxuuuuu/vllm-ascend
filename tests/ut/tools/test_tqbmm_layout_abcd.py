@@ -234,6 +234,56 @@ def test_bindoff_only_rewrites_macro_worker_invocations(tmp_path, monkeypatch):
     assert report["macro_bindoff_compiles"] == seen[1:]
 
 
+@pytest.mark.parametrize("case", runner.STRUCTURE_CASES)
+def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, case):
+    args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "P1", "N-on"])
+    worker = runner.parse_args(runner.worker_command(args, 8192, 0, case)[3:])
+    assert worker.structure_cases == [case] and worker.macro_bind_off and worker.l0_panel_ab
+    monkeypatch.setattr(runner.subprocess, "run", lambda cmd: None)
+
+    def fake_worker(args):
+        for suffix in ([""] if case == "P0" else ["", "_probe"]):
+            ir = tmp_path / "kernel.mlir"
+            ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
+            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
+        return {}
+
+    monkeypatch.setattr(runner, "worker", fake_worker)
+    calls = runner.bindoff_worker(worker)["structure_compiles"]
+    assert calls[0][-1].endswith("=False")
+    assert calls[-1][-1].endswith("=True") == case.endswith("-on")
+    raw = case in runner.RAW_CASES
+    values = {"composition": 4, "native_prepacked": 2, runner.L0_QUAD_CASE: 6}
+    domains = {"prequantized": {"median_ms": values}}
+    if raw:
+        domains["raw_int32"] = {"median_ms": {case: 3}}
+    else:
+        values[case] = 3
+    report = {"T": 8192, "seed": 0, "timings": {"graph": domains},
+              "layout_abcd": {"target": case, "probe": case, "probe_dtype": "int32" if raw else "bfloat16"}}
+    row, = runner.layout_comparisons(report)
+    assert row["I_over_probe"] == (None if raw else 2)
+    assert list(runner.timing_rows(report))[-1]["speedup_vs_composition"] == (None if raw else 4 / 3)
+
+
+def test_structure_keeps_successful_cases_if_compiler_fails(tmp_path, monkeypatch):
+    out = tmp_path / "results"
+
+    def run(command, *unused):
+        case = command[command.index("--structure-cases") + 1]
+        if case == "N-on":
+            raise runner.WorkerFailure("compiler crashed", "worker_error")
+        return {"T": 8192, "seed": 0, "timings": {}, "layout_abcd": {"probe": case}}
+
+    monkeypatch.setattr(runner, "run_worker", run)
+    with pytest.raises(SystemExit, match="Some structure probes failed"):
+        runner.main(["--quant-model", str(tmp_path), "--output", str(out), "--tokens", "8192", "--seeds", "0",
+                     "--structure-cases", "N-on", "K"])
+    result = runner.json.loads((out / "results.json").read_text())
+    assert result["run_status"] == "partial_failure"
+    assert len(result["reports"]) == len(result["failures"]) == 1
+
+
 def test_focus_prefers_observed_pmu_only_counts_one_export(tmp_path):
     kernel = "_transpose_quant_batch_matmul_v2_kernel"
     (tmp_path / "kernel_details.csv").write_text(f"Name,Duration(us),aic_icache_miss_rate\n{kernel},12,0.1\n")

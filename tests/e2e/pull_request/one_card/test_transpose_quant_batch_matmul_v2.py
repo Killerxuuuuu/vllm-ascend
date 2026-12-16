@@ -57,13 +57,21 @@ def test_macro_w_lookahead_exact_and_changed_replay(t, g, k, n):
     _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_w_lookahead)
 
 
-def _check_macro_panel_replay(t, g, k, n, bind):
+@pytest.mark.parametrize("variant", ["P1", "K", "N", "KN"])
+@pytest.mark.parametrize("shape", [(128, 1, 4096, 256), (129, 2, 2048, 133)])
+def test_macro_structure_exact_replay(variant, shape):
+    _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant == "P1")
+
+
+def _check_macro_panel_replay(t, g, k, n, bind, raw=False):
     gen = torch.Generator().manual_seed(31)
     x = torch.randint(-128, 128, (t, g, k), dtype=torch.int8, generator=gen)
     w = torch.randint(-128, 128, (g, n, k), dtype=torch.int8, generator=gen)
     sx, sw = torch.rand(t, g, generator=gen), torch.rand(g, n, generator=gen)
     acc = torch.bmm(x.transpose(0, 1).double(), w.transpose(1, 2).double()).transpose(0, 1)
     golden = ((acc.float() * sw[None]) * sx[:, :, None]).bfloat16()
+    if raw:
+        golden = acc.to(torch.int32)
     q = x.npu()
     plan = PreparedMacroTQBMMV2(
         q,

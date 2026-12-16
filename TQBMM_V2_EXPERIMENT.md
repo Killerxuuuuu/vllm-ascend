@@ -421,3 +421,29 @@ K=4096 时，每个输出 tile 的源码 dot 从 8 次降到 4 次，相邻 dot 
 `I_over_B` 越接近 1 表示与原生预打包参考耗时越接近。若 I 编译或数值失败，不回退到 H 冒充 I。
 可选机制验证：上节模拟命令中的 `for CASE in G H` 改为 `for CASE in H I`，使用新的输出目录。
 同一 core、稳态下按相同 K 工作量比较累计 Cube 等待和 MMAD 占比，排除 tile 结束的 FIXP 等待。
+
+## 结构对照：INT32 主循环、W 方向和整块输出
+
+仅用于 A3、G=1、预量化输入。每个候选、T、seed 单独起进程，与 A/B/I 同轮测量。
+I 固定关闭自动子块绑定，只有 N-on 和 KN-on 的新 kernel 打开；实际编译参数保存在
+报告的 `structure_compiles`。不要再叠加旧 bind-off 包装脚本或 `--l0-panel-ab`。
+
+| 参数 | 变化 |
+| --- | --- |
+| P0 / P1 | 原生 / Triton 直接输出未缩放 INT32，对照完整 CPU 点积并验证换输入回放。写回字节翻倍，不能把与 I 的差值当作缩放耗时。 |
+| K | 提前把 W 排成 `[G,Nt,K/1024,128,1024]`，每次读 128 行再转置给 dot。保留 I 的分片写回。 |
+| N-off / N-on | 保留 I 的 W，整块缩放写回，比较自动子块绑定关 / 开。 |
+| KN-off / KN-on | 同时使用 K 的 W 和 N 的整块输出，比较绑定关 / 开。 |
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-structure.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --structure-cases P1 P0 K N-off KN-off N-on KN-on --tokens 8192 --seeds 0 1 \
+  --timing-mode graph --device npu:0 --tp-size 8 --tp-rank 0 --timeout 1200
+```
+
+查看 `layout_comparison.csv`：只给完整 BF16 算子计算 A 和 I 相对候选的加速比。
+每轮先做严格检查；非致命候选失败保存在 `results.json` 的 `failures` 中，最终返回非零。
+设备异常或超时直接停止，前面完成的报告保留在 JSON。用新的输出目录、单个 seed 和
+`--profile-metric MemoryAccess` 或 `--profile-metric PipeUtilization` 可单独采集目标及 B/I 对照；
+计时不同时开 profiler。
