@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native/V2 diagnostic contract, no torch or A3 required."""
 
+import csv
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -298,6 +299,46 @@ def test_focus_prefers_observed_pmu_only_counts_one_export(tmp_path):
     (counter,) = focus["operators"][0]["counter_call_means"].values()
     assert counter == {"mean": 2048, "covered_calls": 1}
     assert profiling.layout_profile_focus(tmp_path, "v2_prepacked", "L2Cache", 2)["counter_status"] == "not_observed"
+
+
+def test_pk_profile_summary_separates_controls_and_partial_counters(tmp_path, monkeypatch):
+    out = tmp_path / "profile"
+    target = "v2_probe_PK"
+
+    def run(command, *unused):
+        args = runner.parse_args(command[3:])
+        assert args.structure_cases == ["PK"] and args.profile_metric == "PipeUtilization"
+        assert args.profile_replays == 2 and args.graph_batch_size == 1
+        profiles = {}
+        for case in ("native_prepacked", runner.L0_QUAD_CASE, target):
+            directory = tmp_path / case
+            directory.mkdir()
+            name = "QuantBatchMatmulV3" if case == "native_prepacked" else "_transpose_quant_batch_matmul_v2_kernel"
+            counter = "aic_mac_ratio" if case == "native_prepacked" else "aic_mte2_ratio"
+            rows = f"{name},10,0.5\n"
+            if case != runner.L0_QUAD_CASE:
+                rows += f"{name},12,{'N/A' if case == target else '0.3'}\n"
+            (directory / "kernel_details.csv").write_text(f"Name,Duration(us),{counter}\n{rows}")
+            profiles[case] = profiling.layout_profile_focus(directory, case, args.profile_metric, 2)
+        return {
+            "T": 8192, "seed": 0, "timings": {}, "profiles": profiles,
+            "layout_abcd": {"probe": "PK", "target": target, "probe_dtype": "int32"},
+        }
+
+    monkeypatch.setattr(runner, "run_worker", run)
+    runner.main([
+        "--quant-model", str(tmp_path), "--output", str(out), "--tokens", "8192", "--seeds", "0",
+        "--structure-cases", "PK", "--timing-mode", "graph", "--profile-metric", "PipeUtilization",
+        "--profile-replays", "2", "--graph-batch-size", "1",
+    ])
+    with (out / "profile_summary.csv").open(newline="", encoding="utf-8") as handle:
+        b, i, pk = csv.DictReader(handle)
+    assert [row["case"] for row in (b, i, pk)] == ["B", "I", "PK"]
+    assert b["dtype"] == i["dtype"] == "bfloat16" and pk["dtype"] == "int32"
+    assert b["status"] == "observed" and b["aic_mac_ratio"] == "0.4"
+    assert i["status"] == "check_tasks" and not i["matmul_us"]
+    assert pk["status"] == "partial_coverage" and not pk["aic_mte2_ratio"] and pk["matmul_us"] == "11.0"
+    assert not (out / "layout_comparison.csv").exists()
 
 
 def test_focus_empty_capture_fails(tmp_path):

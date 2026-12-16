@@ -431,6 +431,7 @@ I 固定关闭自动子块绑定，只有 N-on 和 KN-on 的新 kernel 打开；
 | 参数 | 变化 |
 | --- | --- |
 | P0 / P1 | 原生 / Triton 直接输出未缩放 INT32，对照完整 CPU 点积并验证换输入回放。写回字节翻倍，不能把与 I 的差值当作缩放耗时。 |
+| PK | 使用 K 的 NK 权重分块及读取方式，其余与 P1 一致。比较 PK 和 P1 可观察改布局对 INT32 路径的影响；P0 是原生 INT32 参考。 |
 | K | 提前把 W 按 `[G,Nt,K/1024,128,1024]` 的顺序写入三维 ND 缓冲区 `[G*Nt*(K/1024),128,1024]`，每次读 128 行再转置给 dot。保留 I 的分片写回。 |
 | N-off / N-on | 保留 I 的 W，整块缩放写回，比较自动子块绑定关 / 开。 |
 | KN-off / KN-on | 同时使用 K 的 W 和 N 的整块输出，比较绑定关 / 开。 |
@@ -446,12 +447,25 @@ python -m pytest -q tests/e2e/pull_request/one_card/test_transpose_quant_batch_m
 ```bash
 RUN=$(mktemp -d /home/xusiyuan/tqbmm-structure.XXXXXX)
 python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
-  --structure-cases P1 P0 K N-off KN-off N-on KN-on --tokens 8192 --seeds 0 1 \
+  --structure-cases P1 P0 PK K N-off KN-off N-on KN-on --tokens 8192 --seeds 0 1 \
   --timing-mode graph --device npu:0 --tp-size 8 --tp-rank 0 --timeout 1200
 ```
 
 查看 `layout_comparison.csv`：只给完整 BF16 算子计算 A 和 I 相对候选的加速比。
 每轮先做严格检查；非致命候选失败保存在 `results.json` 的 `failures` 中，最终返回非零。
-设备异常或超时直接停止，前面完成的报告保留在 JSON。用新的输出目录、单个 seed 和
-`--profile-metric MemoryAccess` 或 `--profile-metric PipeUtilization` 可单独采集目标及 B/I 对照；
-计时不同时开 profiler。
+设备异常或超时直接停止，前面完成的报告保留在 JSON。计时结束后单独采集，不混用 profiler 延迟和无插桩计时。
+
+```bash
+for metric in PipeUtilization MemoryAccess L2Cache; do
+  python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/$metric" \
+    --structure-cases KN-on P0 P1 PK --tokens 8192 --seeds 0 --device npu:0 \
+    --layer 0 --tp-size 8 --tp-rank 0 --timing-mode graph --warmup 20 --timeout 1200 \
+    --graph-batch-size 4 --profile-replays 4 --profile-metric "$metric" || break
+  cat "$RUN/$metric/profile_summary.csv"
+done
+```
+
+每组 `profile_summary.csv` 的 `probe` 标识独立进程，`case` 是该进程中的 B、I 或候选。
+`matmul_us` 是单次矩阵乘任务的平均时长，不是整张图的延迟。每项计划采集 16 次调用。
+`check_tasks` 表示记录异常或不能一一匹配，`partial_coverage` 表示部分计数器未覆盖全部调用，
+`not_observed` 表示未观测到请求的计数器。空白不是零；可查对应目录的 `focus.json` 核对。

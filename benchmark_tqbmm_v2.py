@@ -26,8 +26,8 @@ L0_PAIR_CASE = "v2_macro_l0_pair"
 L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
-STRUCTURE_CASES = ("P1", "P0", "K", "N-off", "KN-off", "N-on", "KN-on")
-RAW_CASES = ("P0", "P1")
+RAW_CASES = ("P0", "P1", "PK")
+STRUCTURE_CASES = (*RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on")
 
 
 def v1_options():
@@ -68,7 +68,7 @@ def parse_args(argv=None):
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
-        help="Isolated A/B/I + one probe per worker. P0/P1 raw INT32, K transposed panels, N direct store, KN both.",
+        help="A/B/I + probe. P0/P1/PK raw INT32 (native/I/K), K transposed panels, N direct store, KN both.",
     )
     parser.add_argument("--layout-abcd", action="store_true", help="G=1 prequantized native/layout comparison, no V1")
     parser.add_argument(
@@ -96,7 +96,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--profile-metric",
         choices=("PipeUtilization", "MemoryAccess", "L2Cache"),
-        help="Profile Graph replays instead of timing; requires --layout-abcd --timing-mode graph",
+        help="Profile Graph replays instead of timing; use --timing-mode graph with layout or structure cases.",
     )
     parser.add_argument(
         "--profile-cases",
@@ -662,6 +662,40 @@ def timing_rows(report):
                 }
 
 
+def structure_profile_rows(report):
+    """One row per capture. Never attribute layout tasks or partial counter samples to matmul."""
+    layout = report.get("layout_abcd", {})
+    if "probe" not in layout or not report.get("profiles"):
+        return
+    labels = {"native_prepacked": "B", L0_QUAD_CASE: "I", layout["target"]: layout["probe"]}
+    for name, focus in report["profiles"].items():
+        calls = focus["logical_calls"]
+        families = ("triton_tqbmm",) if name.startswith("v2") else ("native_quant_matmul_candidate", "other_matmul")
+        ops = [op for op in focus["operators"] if op["family"] in families]
+        valid = (
+            not focus["invalid_rows"]
+            and focus["matched_matmul_tasks"] == calls
+            and len(ops) == 1
+            and ops[0]["calls"] == calls
+        )
+        counters = ops[0].get("counter_call_means", {}) if valid else {}
+        fields = focus["requested_fields_on_matmul"]
+        values = {key: counters[key]["mean"] for key in fields if counters.get(key, {}).get("covered_calls") == calls}
+        status = focus["counter_status"]
+        if not valid:
+            status = "check_tasks"
+        elif len(values) != len(fields):
+            status = "partial_coverage"
+        yield {
+            "T": report["T"], "seed": report["seed"], "metric": focus["requested_metric"],
+            "probe": layout["probe"], "case": labels[name],
+            "dtype": layout["probe_dtype"] if name == layout["target"] else "bfloat16",
+            "logical_calls": calls, "matched": focus["matched_matmul_tasks"], "tasks": focus["observed_tasks"],
+            "status": status, "matmul_us": ops[0]["mean_us"] if valid else None,
+            **{key: values.get(key) for key in fields},
+        }
+
+
 def layout_comparisons(report):
     if "layout_abcd" not in report:
         return
@@ -759,7 +793,7 @@ def bindoff_worker(args):
                 kind = "probe" if is_probe else "control"
                 seen.add(kind)
                 prefix = "--enable-auto-bind-sub-block="
-                if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe == "P1"):
+                if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe in ("P1", "PK")):
                     raise RuntimeError("Missing macro sub-block compiler flag")
                 cmd = [prefix + str(enabled) if str(s).startswith(prefix) else s for s in cmd]
                 calls.append([str(s) for s in cmd])
@@ -824,11 +858,16 @@ def main(argv=None):
                 for row in layout_comparisons(report):
                     print("RESULT", json.dumps(row, allow_nan=False), flush=True)
             write_json(args.output / "results.json", payload)
-        for filename, extract in (("timings.csv", timing_rows), ("layout_comparison.csv", layout_comparisons)):
+        for filename, extract in (
+            ("timings.csv", timing_rows),
+            ("layout_comparison.csv", layout_comparisons),
+            ("profile_summary.csv", structure_profile_rows),
+        ):
             rows = [row for report in payload["reports"] for row in extract(report)]
             if rows:
                 with (args.output / filename).open("x", newline="", encoding="utf-8") as handle:
-                    writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                    # Different NPU core types may expose different PMU fields.
+                    writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
                     writer.writeheader()
                     writer.writerows(rows)
         payload["run_status"] = "partial_failure" if payload.get("failures") else "completed"

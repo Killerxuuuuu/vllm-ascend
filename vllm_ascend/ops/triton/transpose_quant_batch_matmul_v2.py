@@ -576,8 +576,8 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
 
     def bind_structure_probe(self, variant):
-        """P1: unscaled INT32. K: NK panels. N: whole-tile epilogue. KN: both."""
-        if variant not in ("P1", "K", "N", "KN"):
+        """P1/PK: raw INT32 with I/K weights. K: NK panels. N: whole-tile epilogue. KN: both."""
+        if variant not in ("P1", "PK", "K", "N", "KN"):
             raise ValueError("Unknown macro structure probe")
         self.bind_l0_quad()  # Same layout, block-size and divisibility guards as I.
         x, packed, sx, sw, output, t, g, k, n, *strides = self._arguments
@@ -585,10 +585,10 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         bm, bn, _ = self._block_shape
         if not k or not t:
             raise ValueError("Structure probes require nonempty T and K")
-        panel_nk = variant in ("K", "KN")
+        panel_nk = variant in ("K", "KN", "PK")
         if panel_nk:
             packed = _pack_nk_panels(packed, bk)
-        raw = variant == "P1"
+        raw = variant in ("P1", "PK")
         if raw:
             output = torch.empty((t, g, n), device=x.device, dtype=torch.int32)
         for name, buf in (("packed_weight", packed), ("output", output)):

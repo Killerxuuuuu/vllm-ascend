@@ -71,10 +71,10 @@ def test_macro_nk_panel_nd_storage():
     torch.testing.assert_close(nk.cpu().reshape(expected.shape), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("variant", ["P1", "K", "N", "KN"])
+@pytest.mark.parametrize("variant", ["P1", "PK", "K", "N", "KN"])
 @pytest.mark.parametrize("shape", [(128, 1, 4096, 256), (129, 2, 2048, 133)])
 def test_macro_structure_exact_replay(variant, shape):
-    _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant == "P1")
+    _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant in ("P1", "PK"))
 
 
 def _check_macro_panel_replay(t, g, k, n, bind, raw=False):
