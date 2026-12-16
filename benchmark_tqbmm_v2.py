@@ -7,10 +7,13 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
+from unittest.mock import patch
 
 from tools.dsv4_a3_wo.runtime_options import internal_format_enabled
 from tools.dsv4_a3_wo.tune_tqbmm import run_worker, write_json
@@ -21,6 +24,7 @@ MACRO_CASES = ("v2_macro", "v2_macro_prepacked")
 TILE_MAJOR_CASE = "v2_macro_tile_major"
 L0_PAIR_CASE = "v2_macro_l0_pair"
 L0_QUAD_CASE = "v2_macro_l0_quad"
+W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
 
 
@@ -81,6 +85,8 @@ def parse_args(argv=None):
     parser.add_argument(
         "--l0-quad", action="store_true", help="With --l0-panel-ab, also time I: K=1024 on H's buffers."
     )
+    parser.add_argument("--w-lookahead", action="store_true", help="Add J alongside I; pre-load the next W panel.")
+    parser.add_argument("--macro-bind-off", action="store_true", help="A3 diagnostic: disable sub-block binding only for macro JITs.")
     parser.add_argument(
         "--profile-metric",
         choices=("PipeUtilization", "MemoryAccess", "L2Cache"),
@@ -89,13 +95,19 @@ def parse_args(argv=None):
     parser.add_argument(
         "--profile-cases",
         nargs="+",
-        choices=(*LAYOUT_CASES, *MACRO_CASES, TILE_MAJOR_CASE, L0_PAIR_CASE, L0_QUAD_CASE),
+        choices=(*LAYOUT_CASES, *MACRO_CASES, TILE_MAJOR_CASE, L0_PAIR_CASE, L0_QUAD_CASE, W_LOOKAHEAD_CASE),
         help="Default: all enabled layouts in the same worker",
     )
     parser.add_argument("--profile-replays", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.macro_bind_off and not args.l0_panel_ab:
+        parser.error("--macro-bind-off requires --l0-panel-ab")
+    if args.w_lookahead and not args.l0_quad:
+        parser.error("--w-lookahead requires --l0-quad")
+    if W_LOOKAHEAD_CASE in (args.profile_cases or ()) and not args.w_lookahead:
+        parser.error(f"{W_LOOKAHEAD_CASE} requires --w-lookahead")
     if args.l0_quad and not args.l0_panel_ab:
         parser.error("--l0-quad requires --l0-panel-ab")
     if L0_QUAD_CASE in (args.profile_cases or ()) and not args.l0_quad:
@@ -105,8 +117,8 @@ def parse_args(argv=None):
             parser.error("--l0-panel-ab is a standalone A/B/G/H mode with fixed macro tiles and stages=2")
         if any(getattr(args, name) != parser.get_default(name) for name in ("block_shape", "panel_k", "programs")):
             parser.error("--l0-panel-ab fixes G/H scheduling; do not supply V2 persistent tuning options")
-        if set(args.profile_cases or ()) - {*L0_AB_CASES, L0_QUAD_CASE}:
-            parser.error("--l0-panel-ab only profiles A/B/G/H (and I with --l0-quad)")
+        if set(args.profile_cases or ()) - {*L0_AB_CASES, L0_QUAD_CASE, W_LOOKAHEAD_CASE}:
+            parser.error("--l0-panel-ab only profiles A/B/G/H and enabled I/J variants")
         args.layout_abcd = True
         args.tile_major_weight = True
     elif L0_PAIR_CASE in (args.profile_cases or ()):
@@ -198,6 +210,10 @@ def worker_command(args, tokens, seed):
         command.append("--l0-panel-ab")
         if args.l0_quad:
             command.append("--l0-quad")
+        if args.w_lookahead:
+            command.append("--w-lookahead")
+        if args.macro_bind_off:
+            command.append("--macro-bind-off")
     elif args.layout_abcd:
         command.append("--layout-abcd")
     if args.macro_tile:
@@ -404,6 +420,9 @@ def worker(args):
                             tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_QUAD_PANEL_K
                         ),
                     )
+                if args.w_lookahead:
+                    prequantized[W_LOOKAHEAD_CASE] = g_plan.bind_w_lookahead()
+                    layout_metadata.update(scope="A/B/G/H/I/J prequantized; J shares I's buffers, grid and dot size")
             elif args.macro_tile:
                 macro_shape = (*args.macro_tile, config.block_shape[2])
                 for name, operand in zip(MACRO_CASES, (weight, packed)):
@@ -595,6 +614,9 @@ def layout_comparisons(report):
             if L0_QUAD_CASE in ms:
                 i = ms[L0_QUAD_CASE]
                 row.update(I_ms=i, H_over_I=h / i, A_over_I=a / i, I_over_B=i / b)
+                if W_LOOKAHEAD_CASE in ms:
+                    j = ms[W_LOOKAHEAD_CASE]
+                    row.update(J_ms=j, I_over_J=i / j, A_over_J=a / j, J_over_B=j / b)
             yield row
             continue
         a, b, c, d = (ms[name] for name in LAYOUT_CASES)
@@ -636,10 +658,42 @@ def layout_comparisons(report):
         }
 
 
+def bindoff_worker(args):
+    """Apply the server's validated compiler workaround only inside this diagnostic worker."""
+    original = subprocess.run
+    calls = []
+
+    def run(*pos, **kw):
+        cmd = pos[0] if pos else kw.get("args")
+        if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name == "bishengir-compile":
+            ir = [Path(s) for s in cmd if str(s).endswith(".mlir")]
+            if any("_transpose_quant_batch_matmul_v2_kernel_macro" in p.read_text(encoding="utf-8") for p in ir):
+                prefix = "--enable-auto-bind-sub-block="
+                if not any(str(s).startswith(prefix) for s in cmd):
+                    raise RuntimeError("Missing macro sub-block compiler flag")
+                cmd = [prefix + "False" if str(s).startswith(prefix) else s for s in cmd]
+                calls.append([str(s) for s in cmd])
+                print("[macro JIT] --enable-auto-bind-sub-block=False", flush=True)
+                if pos:
+                    pos = (cmd, *pos[1:])
+                else:
+                    kw["args"] = cmd
+        return original(*pos, **kw)
+
+    # A default-cache hit would bypass the hook and invalidate this comparison.
+    with tempfile.TemporaryDirectory(prefix="macro-jit-", dir=args.output) as cache:
+        with patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}), patch.object(subprocess, "run", run):
+            report = worker(args)
+    if not calls:
+        raise RuntimeError("No bind-off macro compile observed")
+    report["macro_bindoff_compiles"] = calls
+    return report
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.worker:
-        print(json.dumps(worker(args), indent=2, allow_nan=False))
+        print(json.dumps(bindoff_worker(args) if args.macro_bind_off else worker(args), indent=2, allow_nan=False))
         return
     commands = [worker_command(args, tokens, seed) for tokens in args.tokens for seed in args.seeds]
     if args.dry_run:

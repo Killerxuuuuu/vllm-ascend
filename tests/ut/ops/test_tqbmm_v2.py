@@ -121,6 +121,15 @@ def load_kernels(language):
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("tile_major", [False, True])
 def test_macro_addresses_traffic_and_integer_golden(shape, bk, packed, tile_major):
+    _check_macro_kernel(shape, bk, packed, tile_major)
+
+
+@pytest.mark.parametrize("k", [1024, 3072, 4096])
+def test_w_lookahead_loads_each_panel_once_and_drains(k):
+    _check_macro_kernel((3, 2, k, 35), 1024, False, True, True)
+
+
+def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False):
     t, g, k, n = shape
     bm = bn = 128
     rng = np.random.default_rng(17)
@@ -175,7 +184,7 @@ def test_macro_addresses_traffic_and_integer_golden(shape, bk, packed, tile_majo
     for group in range(g):
         for pid in range(mt * nt):
             kernel = load_kernel_namespace(BlockLanguage(pid, group))["_transpose_quant_batch_matmul_v2_kernel_macro"]
-            kernel(*pointers, t, g, k, n, *strides, bm, bn, bk, tile_major)
+            kernel(*pointers, t, g, k, n, *strides, bm, bn, bk, tile_major, w_lookahead)
     golden = np.einsum("tgk,gkn->tgn", x.astype(np.int64), w.astype(np.int64))
     np.testing.assert_array_equal(y, (golden.astype(np.float32) * sw[None]) * sx[:, :, None])
     np.testing.assert_array_equal(writes, 1)

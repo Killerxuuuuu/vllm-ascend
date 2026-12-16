@@ -52,6 +52,11 @@ def test_macro_l0_quad_exact_and_changed_replay(t, g, k, n):
     _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_l0_quad)
 
 
+@pytest.mark.parametrize("t,g,k,n", [(128, 1, 4096, 256), (129, 2, 1024, 133), (129, 1, 3072, 133)])
+def test_macro_w_lookahead_exact_and_changed_replay(t, g, k, n):
+    _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_w_lookahead)
+
+
 def _check_macro_panel_replay(t, g, k, n, bind):
     gen = torch.Generator().manual_seed(31)
     x = torch.randint(-128, 128, (t, g, k), dtype=torch.int8, generator=gen)

@@ -202,6 +202,38 @@ def test_l0_quad_is_opt_in_for_workers_pmu_and_csv():
     assert i["int8_operand_bytes_per_k_step"] == h["int8_operand_bytes_per_k_step"] * 2
 
 
+def test_w_lookahead_requires_i_and_reports_paired_ratios():
+    base = ["--quant-model", ".", "--output", "unused", "--timing-mode", "graph", "--l0-panel-ab"]
+    with pytest.raises(SystemExit):
+        runner.parse_args([*base, "--w-lookahead"])
+    args = runner.parse_args([*base, "--l0-quad", "--w-lookahead", "--macro-bind-off"])
+    parsed = runner.parse_args(runner.worker_command(args, 8192, 0)[3:])
+    assert parsed.w_lookahead and parsed.macro_bind_off
+    ms = dict(zip((*runner.L0_AB_CASES, runner.L0_QUAD_CASE, runner.W_LOOKAHEAD_CASE), [4, 2, 8, 5, 3, 2]))
+    report = {"T": 8192, "seed": 0, "layout_abcd": {}, "timings": {"graph": {"prequantized": {"median_ms": ms}}}}
+    (row,) = runner.layout_comparisons(report)
+    assert (row["J_ms"], row["I_over_J"], row["A_over_J"], row["J_over_B"]) == (2, 1.5, 2, 1)
+
+
+def test_bindoff_only_rewrites_macro_worker_invocations(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda cmd: seen.append(cmd))
+    original = "--enable-auto-bind-sub-block=True"
+
+    def fake_worker(args):
+        for name in ("other", "_transpose_quant_batch_matmul_v2_kernel_macro"):
+            ir = tmp_path / f"{name}.mlir"
+            ir.write_text(name, encoding="utf-8")
+            runner.subprocess.run(["bishengir-compile", str(ir), original])
+        return {}
+
+    monkeypatch.setattr(runner, "worker", fake_worker)
+    args = runner.parse_args(["--quant-model", ".", "--output", str(tmp_path)])
+    report = runner.bindoff_worker(args)
+    assert seen[0][-1] == original and seen[1][-1] == "--enable-auto-bind-sub-block=False"
+    assert report["macro_bindoff_compiles"] == seen[1:]
+
+
 def test_focus_prefers_observed_pmu_only_counts_one_export(tmp_path):
     kernel = "_transpose_quant_batch_matmul_v2_kernel"
     (tmp_path / "kernel_details.csv").write_text(f"Name,Duration(us),aic_icache_miss_rate\n{kernel},12,0.1\n")

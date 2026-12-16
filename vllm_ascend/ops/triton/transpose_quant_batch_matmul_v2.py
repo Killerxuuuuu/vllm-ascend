@@ -346,6 +346,7 @@ def _transpose_quant_batch_matmul_v2_kernel_macro(
     BN: tl.constexpr,
     BK: tl.constexpr,
     TILE_MAJOR_W: tl.constexpr = False,
+    W_LOOKAHEAD: tl.constexpr = False,
 ):
     # One program owns one output rectangle. Subblocks of this wider dot
     # consume common A rows/B columns, rather than reloading them per small tile.
@@ -367,25 +368,46 @@ def _transpose_quant_batch_matmul_v2_kernel_macro(
         # Physical [N,K] view: the contiguous dimension is last on both input DMAs.
         b0 = tl.make_block_ptr(w_ptr + group * SWG, (N, K), (SWN, SWK), (n0, 0), (BN, BK), (1, 0))
     acc = tl.zeros((BM, BN), dtype=tl.int32)
-    for step in range((K + BK - 1) // BK):
-        k0 = step * BK
-        # Absolute advances; do not carry a block pointer or an NZ panel through the loop.
-        ap = tl.advance(a0, (0, k0))
-        if (T % BM == 0) & (K % BK == 0):
+    if W_LOOKAHEAD:
+        # J: tile-major W is padded in N and K is a multiple of BK. Prime
+        # one W panel, request its successor before consuming it, then drain.
+        # The backend owns physical scheduling; this requests, not forces, overlap.
+        w_current = tl.load(b0)
+        for step in range(K // BK - 1):
+            ap = tl.advance(a0, (0, step * BK))
+            if T % BM == 0:
+                a = tl.load(ap)
+            else:
+                a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+            w_next = tl.load(tl.advance(b0, ((step + 1) * BK, 0)))
+            acc = tl.dot(a, w_current, acc, out_dtype=tl.int32)
+            w_current = w_next
+        ap = tl.advance(a0, (0, K - BK))
+        if T % BM == 0:
             a = tl.load(ap)
         else:
             a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
-        if kn_layout:
-            bp = tl.advance(b0, (k0, 0))
-        else:
-            bp = tl.advance(b0, (0, k0))
-        if (N % BN == 0) & (K % BK == 0):
-            b = tl.load(bp)
-        else:
-            b = tl.load(bp, boundary_check=(0, 1), padding_option="zero")
-        if not kn_layout:
-            b = tl.trans(b)
-        acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+        acc = tl.dot(a, w_current, acc, out_dtype=tl.int32)
+    else:
+        for step in range((K + BK - 1) // BK):
+            k0 = step * BK
+            # Absolute advances; do not carry a block pointer or an NZ panel through the loop.
+            ap = tl.advance(a0, (0, k0))
+            if (T % BM == 0) & (K % BK == 0):
+                a = tl.load(ap)
+            else:
+                a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+            if kn_layout:
+                bp = tl.advance(b0, (k0, 0))
+            else:
+                bp = tl.advance(b0, (0, k0))
+            if (N % BN == 0) & (K % BK == 0):
+                b = tl.load(bp)
+            else:
+                b = tl.load(bp, boundary_check=(0, 1), padding_option="zero")
+            if not kn_layout:
+                b = tl.trans(b)
+            acc = tl.dot(a, b, acc, out_dtype=tl.int32)
 
     cols = n0.to(tl.int64) + tl.arange(0, BN)
     sw = tl.load(sw_ptr + group * SSWG + cols * SSWN, mask=cols < N, other=0)
@@ -471,23 +493,33 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         """I: same plan/output as H, one K=1024 source dot; no fallback or extra packing."""
         return self._bind_l0_panel(L0_QUAD_PANEL_K)
 
-    def _bind_l0_panel(self, panel_k):
+    def bind_w_lookahead(self):
+        """J: I's buffers and dot size, one panel of W lookahead."""
+        return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
+
+    def _bind_l0_panel(self, panel_k, w_lookahead=False):
         if not self._tile_major_weight or self._block_shape != L0_PAIR_CONTROL_TILE or self._num_stages != 2:
             raise ValueError("L0 panel requires the tile-major 128x128x128, stages=2 control")
         inner = self._arguments[0].shape[-1]
         if inner % panel_k:
             raise ValueError(f"L0 panel requires K divisible by {panel_k}")
-        return lambda: self._run_macro(panel_k)
+        if w_lookahead and inner < panel_k:
+            raise ValueError("W lookahead requires at least one full K panel")
+        return lambda: self._run_macro(panel_k, w_lookahead)
 
     def __call__(self):
         return self._run_macro(self._block_shape[2])
 
-    def _run_macro(self, bk):
+    def _run_macro(self, bk, w_lookahead=False):
         if not self._empty:
             bm, bn, _ = self._block_shape
-            _transpose_quant_batch_matmul_v2_kernel_macro[self._grid](
-                *self._arguments, BM=bm, BN=bn, BK=bk, TILE_MAJOR_W=self._tile_major_weight, num_stages=self._num_stages
-            )
+            launch = _transpose_quant_batch_matmul_v2_kernel_macro[self._grid]
+            if w_lookahead:
+                launch(*self._arguments, BM=bm, BN=bn, BK=bk, TILE_MAJOR_W=True, W_LOOKAHEAD=True,
+                       num_stages=self._num_stages)
+            else:
+                launch(*self._arguments, BM=bm, BN=bn, BK=bk, TILE_MAJOR_W=self._tile_major_weight,
+                       num_stages=self._num_stages)
         return self.output
 
 

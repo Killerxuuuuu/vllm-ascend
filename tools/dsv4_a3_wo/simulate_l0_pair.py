@@ -6,7 +6,7 @@ import argparse
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("G", "H", "I"))
+    parser.add_argument("case", choices=("G", "H", "I", "J"))
     parser.add_argument("--device", default="npu:0")
     args = parser.parse_args()
 
@@ -34,7 +34,9 @@ def main():
         plan = PreparedMacroTQBMMV2(
             q, w, sx, sw, block_shape=L0_PAIR_CONTROL_TILE, num_stages=2, tile_major_weight=True
         )
-        if args.case == "I":
+        if args.case == "J":
+            run, dot_k = plan.bind_w_lookahead(), L0_QUAD_PANEL_K
+        elif args.case == "I":
             run, dot_k = plan.bind_l0_quad(), L0_QUAD_PANEL_K
         elif args.case == "H":
             run, dot_k = plan.bind_l0_pair(), L0_PAIR_PANEL_K
