@@ -487,11 +487,18 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
 
 
 def _pack_nk_panels(packed, bk):
-    """Reorder an already padded [G, Nt, K, BN] snapshot once, outside capture."""
+    """Pack padded [G, Nt, K, BN] as [G * Nt * (K/BK), BN, BK] outside capture."""
     groups, nt, inner, bn = packed.shape
     if inner % bk:
         raise ValueError("K must contain whole panels")
-    return packed.reshape(groups, nt, inner // bk, bk, bn).swapaxes(-1, -2).contiguous()
+    # A 5-D contiguous allocation can select a different NPU storage format.
+    # Fold the panel indices in kernel order and allocate flat base storage,
+    # just as in _pack_macro_weight. Only this one-time copy swaps the axes.
+    count = groups * nt * (inner // bk)
+    source = packed.reshape(count, bk, bn).swapaxes(1, 2)
+    panels = packed.new_empty((count * bn * bk,)).reshape(count, bn, bk)
+    panels.copy_(source)
+    return panels
 
 
 def _pack_macro_weight(weight, bn):
@@ -584,8 +591,13 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         raw = variant == "P1"
         if raw:
             output = torch.empty((t, g, n), device=x.device, dtype=torch.int32)
-        if any(torch_npu.get_npu_format(buf) not in (0, 2) for buf in (packed, output)):
-            raise ValueError("Structure probes require ND storage")
+        for name, buf in (("packed_weight", packed), ("output", output)):
+            storage_format = torch_npu.get_npu_format(buf)
+            if storage_format not in (0, 2):
+                raise ValueError(
+                    f"Structure probes require ND storage: {variant} {name} "
+                    f"format={storage_format}, shape={tuple(buf.shape)}, stride={buf.stride()}"
+                )
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
         direct = variant in ("N", "KN")

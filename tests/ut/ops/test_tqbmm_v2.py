@@ -563,20 +563,48 @@ def test_macro_pack_matches_physical_panels(host, n, transposed):
         assert not packed[:, panel, :, valid:].any()
 
 
-def test_pack_nk_panels(host):
+@pytest.mark.parametrize("groups,nt,k,bn,bk", [(2, 3, 128, 32, 64), (1, 8, 4096, 128, 1024), (1, 1, 1024, 128, 1024)])
+def test_pack_nk_panels(host, groups, nt, k, bn, bk):
     module, _ = v2_host(host)
 
     class HostArray(np.ndarray):
-        def contiguous(self):
-            return np.ascontiguousarray(self)
+        def new_empty(self, shape):
+            assert shape == (self.size,)
+            return np.empty(shape, dtype=self.dtype).view(HostArray)
 
-    panels = np.arange(2 * 3 * 128 * 32).reshape(2, 3, 128, 32).view(HostArray)
+        def copy_(self, value):
+            assert self.ndim == value.ndim == 3
+            self[...] = value
+
+    rng = np.random.default_rng(42)
+    panels = rng.integers(-128, 128, (groups, nt, k, bn), dtype=np.int8).view(HostArray)
     with pytest.raises(ValueError, match="whole panels"):
         module._pack_nk_panels(panels, 33)
-    packed = module._pack_nk_panels(panels, 64)
-    assert packed.shape == (2, 3, 2, 32, 64) and packed.flags.c_contiguous
-    for panel in range(2):
-        np.testing.assert_array_equal(packed[:, :, panel], panels[:, :, panel * 64 : (panel + 1) * 64].swapaxes(2, 3))
+    packed = module._pack_nk_panels(panels, bk)
+    assert packed.shape == (groups * nt * (k // bk), bn, bk) and packed.flags.c_contiguous
+    assert not np.shares_memory(packed, panels)
+    expected = panels.reshape(groups, nt, k // bk, bk, bn).swapaxes(-1, -2)
+    assert packed.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("invalid", ["packed_weight", "output"])
+def test_structure_storage_guard_identifies_buffer(host, monkeypatch, invalid):
+    module, backend = v2_host(host)
+    x = backend.tensor((128, 1, 1024), "i8")
+    w = backend.tensor((1, 1024, 128), "i8")
+    sx, sw = backend.tensor((128, 1), "f32"), backend.tensor((1, 128), "f32")
+    packed = backend.tensor((1, 1, 1024, 128), "i8")
+    nk = backend.tensor((1, 128, 1024), "i8")
+    monkeypatch.setattr(module, "_pack_macro_weight", lambda *_: packed)
+    monkeypatch.setattr(module, "_pack_nk_panels", lambda *_: nk)
+    plan = module.PreparedMacroTQBMMV2(
+        x, w, sx, sw, block_shape=(128, 128, 128), num_stages=2, tile_major_weight=True
+    )
+    bad_buffer = nk if invalid == "packed_weight" else plan.output
+    bad_buffer.fmt = 29
+    with pytest.raises(ValueError, match=f"KN {invalid} format=29"):
+        plan.bind_structure_probe("KN")
+    assert not backend.launches
 
 
 def test_fixed_and_dynamic_v2_contracts(host):

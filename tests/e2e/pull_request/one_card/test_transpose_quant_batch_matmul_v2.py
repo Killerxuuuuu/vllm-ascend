@@ -12,6 +12,8 @@ from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
     PreparedMacroTQBMMV2,
     PreparedTQBMMV2,
     V2Config,
+    _pack_macro_weight,
+    _pack_nk_panels,
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -55,6 +57,18 @@ def test_macro_l0_quad_exact_and_changed_replay(t, g, k, n):
 @pytest.mark.parametrize("t,g,k,n", [(128, 1, 4096, 256), (129, 2, 1024, 133), (129, 1, 3072, 133)])
 def test_macro_w_lookahead_exact_and_changed_replay(t, g, k, n):
     _check_macro_panel_replay(t, g, k, n, PreparedMacroTQBMMV2.bind_w_lookahead)
+
+
+def test_macro_nk_panel_nd_storage():
+    # Reproduce the 0731 TP8 binding without a model, a JIT or a graph.
+    generator = torch.Generator().manual_seed(42)
+    weight = torch.randint(-128, 128, (1, 4096, 1024), dtype=torch.int8, generator=generator, device="cpu")
+    tile_major = _pack_macro_weight(weight.npu(), 128)
+    nk = _pack_nk_panels(tile_major, 1024)
+    assert torch_npu.get_npu_format(nk) in (0, 2)
+    assert nk.is_contiguous() and nk.shape == (32, 128, 1024)
+    expected = weight.reshape(1, 4, 1024, 8, 128).permute(0, 3, 1, 4, 2)
+    torch.testing.assert_close(nk.cpu().reshape(expected.shape), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("variant", ["P1", "K", "N", "KN"])

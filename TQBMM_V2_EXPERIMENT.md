@@ -431,9 +431,17 @@ I 固定关闭自动子块绑定，只有 N-on 和 KN-on 的新 kernel 打开；
 | 参数 | 变化 |
 | --- | --- |
 | P0 / P1 | 原生 / Triton 直接输出未缩放 INT32，对照完整 CPU 点积并验证换输入回放。写回字节翻倍，不能把与 I 的差值当作缩放耗时。 |
-| K | 提前把 W 排成 `[G,Nt,K/1024,128,1024]`，每次读 128 行再转置给 dot。保留 I 的分片写回。 |
+| K | 提前把 W 按 `[G,Nt,K/1024,128,1024]` 的顺序写入三维 ND 缓冲区 `[G*Nt*(K/1024),128,1024]`，每次读 128 行再转置给 dot。保留 I 的分片写回。 |
 | N-off / N-on | 保留 I 的 W，整块缩放写回，比较自动子块绑定关 / 开。 |
 | KN-off / KN-on | 同时使用 K 的 W 和 N 的整块输出，比较绑定关 / 开。 |
+
+仅检查 K/KN 的权重格式和字节顺序时，可在 A3 上执行以下测试，无需权重文件或 Triton 编译：
+
+```bash
+python -m pytest -q tests/e2e/pull_request/one_card/test_transpose_quant_batch_matmul_v2.py::test_macro_nk_panel_nd_storage
+```
+
+全组计时：
 
 ```bash
 RUN=$(mktemp -d /home/xusiyuan/tqbmm-structure.XXXXXX)
