@@ -301,28 +301,99 @@ def test_focus_prefers_observed_pmu_only_counts_one_export(tmp_path):
     assert profiling.layout_profile_focus(tmp_path, "v2_prepacked", "L2Cache", 2)["counter_status"] == "not_observed"
 
 
+def test_exact_profile_targets_isolate_workers_and_allow_retries(tmp_path, capsys):
+    base = ["--quant-model", ".", "--output", str(tmp_path / "unused"), "--tokens", "8192", "--seeds", "0"]
+    targets = ["--profile-targets", "KN-on", "PK", "I", "I"]
+    options = ["--timing-mode", "graph", "--profile-metric", "PipeUtilization"]
+    for extra in ([], [*options, "--structure-cases", "P0"], [*options, "--worker"]):
+        with pytest.raises(SystemExit):
+            runner.parse_args([*base, *targets, *extra])
+    runner.main([*base, *targets, *options, "--dry-run"])
+    commands = runner.json.loads(capsys.readouterr().out)["commands"]
+    workers = [runner.parse_args(command[3:]) for command in commands]
+    assert [worker.structure_cases for worker in workers] == [["KN-on"], ["PK"], ["I"]]
+    assert all(worker.worker and worker.macro_bind_off for worker in workers)
+    assert not (tmp_path / "unused").exists()
+
+
+@pytest.mark.parametrize("target", ["B", "I", "KN-on", "PK", "P0", "KNGS-on"])
+def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, target):
+    args = runner.parse_args([
+        "--worker", "--quant-model", ".", "--output", str(tmp_path), "--tokens", "8192", "--seeds", "0",
+        "--profile-targets", target, "--timing-mode", "graph", "--profile-metric", "MemoryAccess",
+    ])
+    monkeypatch.setattr(runner.subprocess, "run", lambda cmd: None)
+
+    def fake_worker(args):
+        if target not in ("B", "P0"):
+            ir = tmp_path / "kernel.mlir"
+            suffix = "" if target == "I" else "_probe"
+            ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
+            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
+        return {}
+
+    monkeypatch.setattr(runner, "worker", fake_worker)
+    calls = runner.bindoff_worker(args)["structure_compiles"]
+    if target in ("B", "P0"):
+        assert not calls
+    else:
+        assert len(calls) == 1 and calls[0][-1].endswith("=True") == target.endswith("-on")
+
+
+def test_profile_timeout_retains_completed_csv_and_failing_target(tmp_path, monkeypatch):
+    out = tmp_path / "pmu"
+
+    def run(command, *unused):
+        case = runner.parse_args(command[3:]).structure_cases[0]
+        if case == "I":
+            assert (out / "profile_summary.csv").is_file()
+            raise runner.WorkerFailure("timed out", "timeout")
+        assert case == "B"
+        (tmp_path / "kernel_details.csv").write_text("Name,Duration(us),aic_mac_ratio\nQuantBatchMatmulV3,12,0.4\n")
+        focus = profiling.layout_profile_focus(tmp_path, "native_prepacked", "PipeUtilization", 1)
+        return {
+            "T": 8192, "seed": 0, "timings": {}, "profiles": {"native_prepacked": focus},
+            "layout_abcd": {"probe": "B", "target": "native_prepacked", "probe_dtype": "bfloat16"},
+        }
+
+    monkeypatch.setattr(runner, "run_worker", run)
+    with pytest.raises(runner.WorkerFailure, match="timed out"):
+        runner.main([
+            "--quant-model", str(tmp_path), "--output", str(out), "--tokens", "8192", "--seeds", "0",
+            "--structure-cases", "PK", "P0", "--profile-metric", "PipeUtilization", "--timing-mode", "graph",
+        ])
+    manifest = runner.json.loads((out / "results.json").read_text())
+    assert len(manifest["commands"]) == 4 and manifest["run_status"] == "failed"
+    assert manifest["failures"][0]["probe"] == "I"
+    assert manifest["failures"][0]["kind"] == "timeout"
+    assert len(manifest["reports"]) == 1
+    with (out / "profile_summary.csv").open(newline="", encoding="utf-8") as handle:
+        row, = csv.DictReader(handle)
+    assert row["case"] == "B" and row["matmul_us"] == "12.0"
+
+
 def test_pk_profile_summary_separates_controls_and_partial_counters(tmp_path, monkeypatch):
     out = tmp_path / "profile"
     target = "v2_probe_PK"
 
     def run(command, *unused):
         args = runner.parse_args(command[3:])
-        assert args.structure_cases == ["PK"] and args.profile_metric == "PipeUtilization"
+        probe, = args.structure_cases
+        assert args.profile_metric == "PipeUtilization"
         assert args.profile_replays == 2 and args.graph_batch_size == 1
-        profiles = {}
-        for case in ("native_prepacked", runner.L0_QUAD_CASE, target):
-            directory = tmp_path / case
-            directory.mkdir()
-            name = "QuantBatchMatmulV3" if case == "native_prepacked" else "_transpose_quant_batch_matmul_v2_kernel"
-            counter = "aic_mac_ratio" if case == "native_prepacked" else "aic_mte2_ratio"
-            rows = f"{name},10,0.5\n"
-            if case != runner.L0_QUAD_CASE:
-                rows += f"{name},12,{'N/A' if case == target else '0.3'}\n"
-            (directory / "kernel_details.csv").write_text(f"Name,Duration(us),{counter}\n{rows}")
-            profiles[case] = profiling.layout_profile_focus(directory, case, args.profile_metric, 2)
+        case = {"B": "native_prepacked", "I": runner.L0_QUAD_CASE, "PK": target}[probe]
+        directory = tmp_path / case
+        directory.mkdir()
+        name = "QuantBatchMatmulV3" if case == "native_prepacked" else "_transpose_quant_batch_matmul_v2_kernel"
+        counter = "aic_mac_ratio" if case == "native_prepacked" else "aic_mte2_ratio"
+        rows = f"{name},10,0.5\n"
+        if case != runner.L0_QUAD_CASE:
+            rows += f"{name},12,{'N/A' if case == target else '0.3'}\n"
+        (directory / "kernel_details.csv").write_text(f"Name,Duration(us),{counter}\n{rows}")
+        profiles = {case: profiling.layout_profile_focus(directory, case, args.profile_metric, 2)}
         return {
             "T": 8192, "seed": 0, "timings": {}, "profiles": profiles,
-            "layout_abcd": {"probe": "PK", "target": target, "probe_dtype": "int32"},
+            "layout_abcd": {"probe": probe, "target": case, "probe_dtype": "int32" if probe == "PK" else "bfloat16"},
         }
 
     monkeypatch.setattr(runner, "run_worker", run)

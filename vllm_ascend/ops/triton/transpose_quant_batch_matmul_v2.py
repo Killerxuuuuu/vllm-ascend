@@ -434,15 +434,39 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
     SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     PANEL_NK: tl.constexpr, RAW_INT: tl.constexpr, DIRECT: tl.constexpr,
+    GROUP_M: tl.constexpr = 1, EARLY_SCALES: tl.constexpr = False,
 ):
     # Keep I/J unchanged, including their JIT signature. Probes use I's dot size.
     pid = tl.program_id(0)
     group = tl.program_id(1).to(tl.int64)
     nt: tl.constexpr = (N + BN - 1) // BN
-    m0 = (pid // nt) * BM
-    n0 = (pid % nt) * BN
+    if GROUP_M > 1:
+        # Nearby programs reuse the same W panel across GROUP_M row tiles.
+        # The last window can have fewer rows; never wrap into the next group.
+        mt: tl.constexpr = (T + BM - 1) // BM
+        window: tl.constexpr = GROUP_M * nt
+        start_m = (pid // window) * GROUP_M
+        if mt % GROUP_M == 0:
+            tile_m = start_m + (pid % GROUP_M)
+            tile_n = (pid % window) // GROUP_M
+        else:
+            active_m = tl.minimum(mt - start_m, GROUP_M)
+            tile_m = start_m + (pid % window) % active_m
+            tile_n = (pid % window) // active_m
+    else:
+        tile_m = pid // nt
+        tile_n = pid % nt
+    m0 = tile_m * BM
+    n0 = tile_n * BN
+    if EARLY_SCALES:
+        # Only two vectors, never a full FP32 scale tile. Keep the same
+        # multiplication order; scheduling their DMA is up to the backend.
+        scale_rows = m0.to(tl.int64) + tl.arange(0, BM)
+        scale_cols = n0.to(tl.int64) + tl.arange(0, BN)
+        early_sx = tl.load(sx_ptr + scale_rows * SSXT + group * SSXG, mask=scale_rows < T, other=0)
+        early_sw = tl.load(sw_ptr + group * SSWG + scale_cols * SSWN, mask=scale_cols < N, other=0)
     a0 = tl.make_block_ptr(x_ptr + group * SXG, (T, K), (SXT, SXK), (m0, 0), (BM, BK), (1, 0))
-    panel = w_ptr + (group * nt + pid % nt) * K * BN
+    panel = w_ptr + (group * nt + tile_n) * K * BN
     if PANEL_NK:
         # Flatten [K/BK, BN, BK] into rows, with BK consecutive bytes per row.
         b0 = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (0, 0), (BN, BK), (1, 0))
@@ -468,10 +492,16 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
         out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
         tl.store(out, acc, mask=(rows[:, None] < T) & (cols[None, :] < N))
     else:
-        sw = tl.load(sw_ptr + group * SSWG + cols * SSWN, mask=cols < N, other=0)
+        if EARLY_SCALES:
+            sw = early_sw
+        else:
+            sw = tl.load(sw_ptr + group * SSWG + cols * SSWN, mask=cols < N, other=0)
         if DIRECT:
             rows = m0.to(tl.int64) + tl.arange(0, BM)
-            sx = tl.load(sx_ptr + rows * SSXT + group * SSXG, mask=rows < T, other=0)
+            if EARLY_SCALES:
+                sx = early_sx
+            else:
+                sx = tl.load(sx_ptr + rows * SSXT + group * SSXG, mask=rows < T, other=0)
             result = (acc.to(tl.float32) * sw[None, :]) * sx[:, None]
             out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
             tl.store(out, result.to(y_ptr.dtype.element_ty), mask=(rows[:, None] < T) & (cols[None, :] < N))
@@ -576,8 +606,8 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
 
     def bind_structure_probe(self, variant):
-        """P1/PK: raw INT32 with I/K weights. K: NK panels. N: whole-tile epilogue. KN: both."""
-        if variant not in ("P1", "PK", "K", "N", "KN"):
+        """P1/PK: INT32. K: NK panels. N: direct store. G: grouped rows. S: early scale loads."""
+        if variant not in ("P1", "PK", "K", "N", "KN", "KNG", "KNS", "KNGS"):
             raise ValueError("Unknown macro structure probe")
         self.bind_l0_quad()  # Same layout, block-size and divisibility guards as I.
         x, packed, sx, sw, output, t, g, k, n, *strides = self._arguments
@@ -585,7 +615,7 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         bm, bn, _ = self._block_shape
         if not k or not t:
             raise ValueError("Structure probes require nonempty T and K")
-        panel_nk = variant in ("K", "KN", "PK")
+        panel_nk = "K" in variant
         if panel_nk:
             packed = _pack_nk_panels(packed, bk)
         raw = variant in ("P1", "PK")
@@ -600,12 +630,14 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
                 )
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
-        direct = variant in ("N", "KN")
+        direct = "N" in variant
+        group_m = GROUP_SIZE_M if "G" in variant else 1
+        early_scales = "S" in variant
 
         def run():
             _transpose_quant_batch_matmul_v2_kernel_macro_probe[self._grid](
                 *arguments, BM=bm, BN=bn, BK=bk, PANEL_NK=panel_nk, RAW_INT=raw, DIRECT=direct,
-                num_stages=self._num_stages,
+                GROUP_M=group_m, EARLY_SCALES=early_scales, num_stages=self._num_stages,
             )
             return output
 

@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import faulthandler
 import hashlib
 import json
 import math
@@ -27,7 +28,9 @@ L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
 RAW_CASES = ("P0", "P1", "PK")
-STRUCTURE_CASES = (*RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on")
+STRUCTURE_CASES = (*RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on")
+PROFILE_CONTROLS = ("B", "I")
+PROFILE_STACK_SECONDS = 90
 
 
 def v1_options():
@@ -70,6 +73,10 @@ def parse_args(argv=None):
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
         help="A/B/I + probe. P0/P1/PK raw INT32 (native/I/K), K transposed panels, N direct store, KN both.",
     )
+    parser.add_argument(
+        "--profile-targets", nargs="+", choices=(*PROFILE_CONTROLS, *STRUCTURE_CASES),
+        help="Profile exactly these structure targets in separate processes, without adding B or I.",
+    )
     parser.add_argument("--layout-abcd", action="store_true", help="G=1 prequantized native/layout comparison, no V1")
     parser.add_argument(
         "--macro-tile",
@@ -108,6 +115,14 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.profile_targets:
+        if not args.profile_metric or args.structure_cases:
+            parser.error("--profile-targets requires --profile-metric and replaces --structure-cases")
+        args.structure_cases = args.profile_targets
+    elif args.profile_metric and args.structure_cases and not args.worker:
+        # A profiler stop can hang on the second capture in the same process.
+        # Each T/seed gets independent B and I controls, not one pair per probe.
+        args.structure_cases = [*PROFILE_CONTROLS, *args.structure_cases]
     if args.structure_cases:
         if args.worker and len(args.structure_cases) != 1:
             parser.error("Each worker must have exactly one structure case")
@@ -221,7 +236,8 @@ def worker_command(args, tokens, seed, structure_case=None):
     if args.check_only:
         command.append("--check-only")
     if args.structure_cases:
-        command.extend(["--structure-cases", structure_case or args.structure_cases[0]])
+        option = "--profile-targets" if args.profile_metric else "--structure-cases"
+        command.extend([option, structure_case or args.structure_cases[0]])
     elif args.l0_panel_ab:
         command.append("--l0-panel-ab")
         if args.l0_quad:
@@ -420,20 +436,24 @@ def worker(args):
                 )
                 if args.structure_cases:
                     probe = args.structure_cases[0]
-                    prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
-                    target = "native_raw_int32" if probe == "P0" else "v2_probe_" + probe
-                    if probe == "P0":
+                    if not args.profile_metric or probe == "I":
+                        prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
+                    if probe in PROFILE_CONTROLS:
+                        target = "native_prepacked" if probe == "B" else L0_QUAD_CASE
+                    elif probe == "P0":
+                        target = "native_raw_int32"
                         q2, w2 = q[:, 0], packed[0]
                         unit_scale = torch.ones(columns, dtype=torch.float32, device=q.device)
 
                         def candidate():
                             return torch_npu.npu_quant_matmul(q2, w2, unit_scale, output_dtype=torch.int32).unsqueeze(1)
                     else:
+                        target = "v2_probe_" + probe
                         candidate = g_plan.bind_structure_probe(probe.split("-")[0])
-                    if probe not in RAW_CASES:
-                        prequantized[target] = candidate
+                        if probe not in RAW_CASES:
+                            prequantized[target] = candidate
                     layout_metadata.update(
-                        scope="A/B/I + isolated probe; I bind-off, prepack excluded",
+                        scope="isolated profile; prepack excluded" if args.profile_metric else "A/B/I + isolated probe",
                         probe=probe, target=target, probe_dtype="int32" if probe in RAW_CASES else "bfloat16",
                         macro_control_shape=L0_PAIR_CONTROL_TILE, dot_k=L0_QUAD_PANEL_K, num_stages=2,
                     )
@@ -517,7 +537,7 @@ def worker(args):
             expected = functions["composition"]()
             for name, function in functions.items():
                 print(f"Strict check begin: {domain}/{name}", flush=True)
-                if args.structure_cases and name == target:
+                if args.structure_cases and name == target and probe != "B":
                     # I and the probe write the same output. A missed store must
                     # not inherit a correct result from I during the first check.
                     g_plan.output.fill_(float("nan"))
@@ -577,7 +597,7 @@ def worker(args):
             expected = prequantized["composition"]()
             selected = args.profile_cases or prequantized
             if args.structure_cases:
-                selected = ("native_prepacked", L0_QUAD_CASE, target)
+                selected = (target,)
             profile_root = args.output / probe if args.structure_cases else args.output
             for name in dict.fromkeys(selected):
                 case_dir = profile_root / f"T{tokens}-seed{args.seeds[0]}" / name
@@ -776,7 +796,7 @@ def layout_comparisons(report):
 
 
 def bindoff_worker(args):
-    """Keep I bind-off; opt in to auto-binding only for the explicit N-on/KN-on probe."""
+    """Keep I bind-off; opt in to auto-binding only for explicit -on probes."""
     original = subprocess.run
     calls = []
     seen = set()
@@ -789,7 +809,7 @@ def bindoff_worker(args):
             source = "\n".join(p.read_text(encoding="utf-8") for p in ir)
             if "_transpose_quant_batch_matmul_v2_kernel_macro" in source:
                 is_probe = "_transpose_quant_batch_matmul_v2_kernel_macro_probe" in source
-                enabled = is_probe and probe in ("N-on", "KN-on")
+                enabled = is_probe and bool(probe and probe.endswith("-on"))
                 kind = "probe" if is_probe else "control"
                 seen.add(kind)
                 prefix = "--enable-auto-bind-sub-block="
@@ -809,18 +829,39 @@ def bindoff_worker(args):
     with tempfile.TemporaryDirectory(prefix="macro-jit-", dir=args.output) as cache:
         with patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}), patch.object(subprocess, "run", run):
             report = worker(args)
-    if "control" not in seen:
+    if (not args.profile_metric or not probe or probe == "I") and "control" not in seen:
         raise RuntimeError("No bind-off macro compile observed")
-    if probe and probe != "P0" and "probe" not in seen:
+    if probe and probe not in (*PROFILE_CONTROLS, "P0") and "probe" not in seen:
         raise RuntimeError("No structure probe compilation observed")
     report["structure_compiles" if probe else "macro_bindoff_compiles"] = calls
     return report
 
 
+def write_summary(path, reports, extract):
+    rows = [row for report in reports for row in extract(report)]
+    if not rows:
+        return
+    # Core types can expose different counters. Publish a complete snapshot
+    # after each capture, even if a later worker hangs or the run is stopped.
+    temporary = path.with_suffix(".csv.tmp")
+    with temporary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(path)
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.worker:
-        print(json.dumps(bindoff_worker(args) if args.macro_bind_off else worker(args), indent=2, allow_nan=False))
+        if args.profile_metric:
+            faulthandler.dump_traceback_later(PROFILE_STACK_SECONDS, repeat=True)
+        try:
+            report = bindoff_worker(args) if args.macro_bind_off else worker(args)
+            print(json.dumps(report, indent=2, allow_nan=False))
+        finally:
+            if args.profile_metric:
+                faulthandler.cancel_dump_traceback_later()
         return
     commands = [
         worker_command(args, tokens, seed, case)
@@ -842,9 +883,10 @@ def main(argv=None):
             try:
                 report = run_worker(command, log, args.timeout, "v2_experiment")
             except WorkerFailure as exc:
-                if not args.structure_cases or exc.kind in ("device_error", "timeout"):
+                if not args.structure_cases:
                     raise
-                case = command[command.index("--structure-cases") + 1]
+                option = "--profile-targets" if args.profile_metric else "--structure-cases"
+                case = command[command.index(option) + 1]
                 payload.setdefault("failures", []).append({
                     "index": index, "probe": case, "kind": exc.kind, "log": str(log),
                     "T": int(command[command.index("--tokens") + 1]),
@@ -852,24 +894,19 @@ def main(argv=None):
                 })
                 write_json(args.output / "results.json", payload)
                 print(f"FAILED {case}: {exc.kind}; {log}", flush=True)
+                if exc.kind in ("device_error", "timeout"):
+                    raise
                 continue
             payload["reports"].append(report)
             if args.structure_cases:
                 for row in layout_comparisons(report):
                     print("RESULT", json.dumps(row, allow_nan=False), flush=True)
             write_json(args.output / "results.json", payload)
-        for filename, extract in (
-            ("timings.csv", timing_rows),
-            ("layout_comparison.csv", layout_comparisons),
-            ("profile_summary.csv", structure_profile_rows),
-        ):
-            rows = [row for report in payload["reports"] for row in extract(report)]
-            if rows:
-                with (args.output / filename).open("x", newline="", encoding="utf-8") as handle:
-                    # Different NPU core types may expose different PMU fields.
-                    writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
-                    writer.writeheader()
-                    writer.writerows(rows)
+            if args.profile_metric and args.structure_cases:
+                write_summary(args.output / "profile_summary.csv", payload["reports"], structure_profile_rows)
+        if not args.profile_metric:
+            write_summary(args.output / "timings.csv", payload["reports"], timing_rows)
+            write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)
         payload["run_status"] = "partial_failure" if payload.get("failures") else "completed"
     except BaseException as error:
         payload.update(run_status="failed", error=str(error))

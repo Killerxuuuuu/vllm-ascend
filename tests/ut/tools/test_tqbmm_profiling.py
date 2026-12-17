@@ -8,7 +8,7 @@ import sys
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -121,6 +121,25 @@ def test_profile_calls():
     profiling.run_profile_calls(function, graph, 16, 4)
     function.assert_not_called()
     assert graph.replay.call_count == 4
+
+
+def test_layout_profiler_saves_one_complete_replay_window(tmp_path):
+    torch, profiler = MagicMock(), MagicMock()
+    torch.testing.assert_close = Mock()
+    graph = torch.npu.NPUGraph.return_value
+    session = profiler.profile.return_value.__enter__.return_value
+    events = []
+    graph.replay.side_effect = lambda: events.append("replay")
+    session.step.side_effect = lambda: events.append("save")
+    args = SimpleNamespace(profile_metric="PipeUtilization", warmup=2, graph_batch_size=4, profile_replays=4)
+    directory = tmp_path / "target"
+    with patch.object(profiling, "layout_profile_focus", return_value={"counter_status": "observed"}) as focus:
+        profiling.capture_layout_graph(torch, profiler, Mock(), Mock(), "v2_probe_KN-on", directory, args)
+    profiler.schedule.assert_called_once_with(wait=0, warmup=0, active=1, repeat=1)
+    assert profiler.profile.call_args.kwargs["schedule"] is profiler.schedule.return_value
+    assert torch.testing.assert_close.call_count == 2
+    assert events == ["replay"] * (profiling.GRAPH_WARMUP_REPLAYS + 4) + ["save"]
+    focus.assert_called_once_with(directory, "v2_probe_KN-on", "PipeUtilization", 16)
 
 
 def test_worker_command_forwards_options(tmp_path):

@@ -138,9 +138,14 @@ def test_w_lookahead_loads_each_panel_once_and_drains(k):
 
 
 @pytest.mark.parametrize("shape", [(128, 1, 4096, 128), (7, 2, 2048, 133)])
-@pytest.mark.parametrize("probe", ["K", "N", "KN", "P1", "PK"])
+@pytest.mark.parametrize("probe", ["K", "N", "KN", "P1", "PK", "KNG", "KNS", "KNGS"])
 def test_macro_structure_probe_exact_storage_and_traffic(shape, probe):
     _check_macro_kernel(shape, 1024, False, True, probe=probe)
+
+
+@pytest.mark.parametrize("t", [512, 641])
+def test_grouped_macro_full_and_ragged_windows(t):
+    _check_macro_kernel((t, 1, 1024, 133), 1024, False, True, probe="KNGS")
 
 
 def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None):
@@ -157,7 +162,7 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
         nt = Language.cdiv(n, bn)
         # Independent physical layout oracle, including N padding in the last panel.
         w_buf = np.pad(w, ((0, 0), (0, 0), (0, nt * bn - n))).reshape(g, k, nt, bn).swapaxes(1, 2).copy(order="C")
-        if probe in ("K", "KN", "PK"):
+        if probe in ("K", "KN", "PK", "KNG", "KNS", "KNGS"):
             w_buf = w_buf.reshape(g, nt, k // bk, bk, bn).swapaxes(-1, -2).copy(order="C")
     sx = rng.random((t, g), dtype=np.float32)
     sw = rng.random((g, n), dtype=np.float32)
@@ -166,6 +171,8 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
         y = np.zeros((t, g, n), dtype=np.int32)
     reads = {"x": 0, "w": 0}
     writes = np.zeros(y.size, dtype=np.int32)
+    events = []
+    tile_origins = []
 
     class BlockLanguage(V2Language):
         @staticmethod
@@ -181,7 +188,9 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
 
         def load(self, pointer, mask=None, other=None, *, boundary_check=(), padding_option=None):
             if isinstance(pointer, Pointer):
+                events.append("scale")
                 return super().load(pointer, mask, other)
+            events.append("panel")
             i, j = [offset + np.arange(size) for offset, size in zip(pointer.offsets, pointer.block)]
             valid = (i[:, None] < pointer.shape[0]) & (j[None, :] < pointer.shape[1])
             assert valid.all() or (boundary_check == (0, 1) and padding_option == "zero")
@@ -190,6 +199,7 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
             return super().load(addresses, valid, 0)
 
         def store(self, pointer, value, mask):
+            tile_origins.append(int(pointer.offset[0, 0]))
             np.add.at(writes, pointer.offset[mask], 1)
             super().store(pointer, value, mask)
 
@@ -203,10 +213,15 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
         for pid in range(mt * nt):
             kernels = load_kernel_namespace(BlockLanguage(pid, group))
             if probe:
+                events.clear()
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe"](
                     *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk,
-                    probe in ("K", "KN", "PK"), probe in ("P1", "PK"), probe in ("N", "KN"),
+                    "K" in probe, probe in ("P1", "PK"), "N" in probe, 4 if "G" in probe else 1, "S" in probe,
                 )
+                if probe in ("KNS", "KNGS"):
+                    assert events == ["scale", "scale"] + ["panel"] * (2 * k // bk)
+                if probe in ("KN", "KNG"):
+                    assert events == ["panel"] * (2 * k // bk) + ["scale", "scale"]
             else:
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro"](
                     *pointers, t, g, k, n, *strides, bm, bn, bk, tile_major, w_lookahead
@@ -215,6 +230,14 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
     expected = golden if probe in ("P1", "PK") else (golden.astype(np.float32) * sw[None]) * sx[:, :, None]
     np.testing.assert_array_equal(y, expected)
     np.testing.assert_array_equal(writes, 1)
+    if probe in ("KNG", "KNGS"):
+        assert tile_origins == [
+            (row * bm * g + group) * n + col * bn
+            for group in range(g)
+            for start in range(0, mt, 4)
+            for col in range(nt)
+            for row in range(start, min(start + 4, mt))
+        ]
     assert reads == {"x": x.size * nt, "w": (w_buf.size if tile_major else w.size) * mt}
 
 

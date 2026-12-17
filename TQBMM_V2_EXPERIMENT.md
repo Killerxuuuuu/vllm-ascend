@@ -425,7 +425,7 @@ K=4096 时，每个输出 tile 的源码 dot 从 8 次降到 4 次，相邻 dot 
 ## 结构对照：INT32 主循环、W 方向和整块输出
 
 仅用于 A3、G=1、预量化输入。每个候选、T、seed 单独起进程，与 A/B/I 同轮测量。
-I 固定关闭自动子块绑定，只有 N-on 和 KN-on 的新 kernel 打开；实际编译参数保存在
+I 固定关闭自动子块绑定，只有名称以 `-on` 结尾的候选打开；实际编译参数保存在
 报告的 `structure_compiles`。不要再叠加旧 bind-off 包装脚本或 `--l0-panel-ab`。
 
 | 参数 | 变化 |
@@ -435,6 +435,9 @@ I 固定关闭自动子块绑定，只有 N-on 和 KN-on 的新 kernel 打开；
 | K | 提前把 W 按 `[G,Nt,K/1024,128,1024]` 的顺序写入三维 ND 缓冲区 `[G*Nt*(K/1024),128,1024]`，每次读 128 行再转置给 dot。保留 I 的分片写回。 |
 | N-off / N-on | 保留 I 的 W，整块缩放写回，比较自动子块绑定关 / 开。 |
 | KN-off / KN-on | 同时使用 K 的 W 和 N 的整块输出，比较绑定关 / 开。 |
+| KNG-on | 以 KN-on 为对照，沿 M 每 4 个 tile 组成一组，组内让相邻 program 先处理相同的 N 列块。目标是提高 W 的缓存复用，不减少逻辑读取量。 |
+| KNS-on | 以 KN-on 为对照，把两条 scale 向量加载移到 K 循环前。仍在 INT32 累加完成后按原顺序乘 Sw、Sx；实际重叠由编译器决定。 |
+| KNGS-on | 同时启用分组和 scale 提前加载。 |
 
 仅检查 K/KN 的权重格式和字节顺序时，可在 A3 上执行以下测试，无需权重文件或 Triton 编译：
 
@@ -447,7 +450,7 @@ python -m pytest -q tests/e2e/pull_request/one_card/test_transpose_quant_batch_m
 ```bash
 RUN=$(mktemp -d /home/xusiyuan/tqbmm-structure.XXXXXX)
 python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
-  --structure-cases P1 P0 PK K N-off KN-off N-on KN-on --tokens 8192 --seeds 0 1 \
+  --structure-cases P1 P0 PK K N-off KN-off N-on KN-on KNG-on KNS-on KNGS-on --tokens 8192 --seeds 0 1 \
   --timing-mode graph --device npu:0 --tp-size 8 --tp-rank 0 --timeout 1200
 ```
 
@@ -458,14 +461,19 @@ python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timi
 ```bash
 for metric in PipeUtilization MemoryAccess L2Cache; do
   python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/$metric" \
-    --structure-cases KN-on P0 P1 PK --tokens 8192 --seeds 0 --device npu:0 \
-    --layer 0 --tp-size 8 --tp-rank 0 --timing-mode graph --warmup 20 --timeout 1200 \
+    --profile-targets KN-on PK P0 P1 I B --tokens 8192 --seeds 0 --device npu:0 \
+    --layer 0 --tp-size 8 --tp-rank 0 --timing-mode graph --warmup 20 --timeout 300 \
     --graph-batch-size 4 --profile-replays 4 --profile-metric "$metric" || break
   cat "$RUN/$metric/profile_summary.csv"
 done
 ```
 
-每组 `profile_summary.csv` 的 `probe` 标识独立进程，`case` 是该进程中的 B、I 或候选。
+结构采集使用独立进程，每个进程只启动一次 profiler。`--profile-targets` 只采指定对象；
+旧命令 `--structure-cases` 搭配 `--profile-metric` 时每个 T/seed 自动加一次 B、I。
+采集前完成预热和精度检查，把全部回放作为一个记录步骤，显式调用 `step()` 保存。
+每个目标完成即更新 `profile_summary.csv`。超时后查看 `results.json` 的 `failures`
+和 `logs/case-*.log`（每 90 秒打印堆栈），补采时使用新目录和剩余目标。
+每组 `profile_summary.csv` 的 `case` 是该进程的唯一采集目标。
 `matmul_us` 是单次矩阵乘任务的平均时长，不是整张图的延迟。每项计划采集 16 次调用。
 `check_tasks` 表示记录异常或不能一一匹配，`partial_coverage` 表示部分计数器未覆盖全部调用，
 `not_observed` 表示未观测到请求的计数器。空白不是零；可查对应目录的 `focus.json` 核对。

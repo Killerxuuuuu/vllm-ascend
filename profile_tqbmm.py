@@ -236,8 +236,11 @@ def capture_layout_graph(torch, profiler, function, expected, name, case_dir, ar
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
     torch.npu.synchronize()
     print(f"Profiling {name}: {args.profile_metric} -> {case_dir}", flush=True)
+    # Treat all measured replays as one active step. Warmup is already complete.
+    # Complete RECORD_AND_SAVE explicitly before tearing down the context.
     with profiler.profile(
         activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+        schedule=profiler.schedule(wait=0, warmup=0, active=1, repeat=1),
         record_shapes=True,
         with_stack=False,
         profile_memory=False,
@@ -247,9 +250,14 @@ def capture_layout_graph(torch, profiler, function, expected, name, case_dir, ar
             data_simplification=False,
         ),
         on_trace_ready=profiler.tensorboard_trace_handler(str(case_dir), analyse_flag=True),
-    ):
+    ) as session:
+        print(f"{name}: replay.begin", flush=True)
         run_profile_calls(function, graph, args.graph_batch_size, args.profile_replays)
         torch.npu.synchronize()
+        print(f"{name}: replay.done; save.begin", flush=True)
+        session.step()
+        print(f"{name}: save.returned", flush=True)
+    print(f"{name}: context.closed", flush=True)
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
     focus = layout_profile_focus(case_dir, name, args.profile_metric, args.graph_batch_size * args.profile_replays)
     focus.update(graph_batch_size=args.graph_batch_size, replays=args.profile_replays)
