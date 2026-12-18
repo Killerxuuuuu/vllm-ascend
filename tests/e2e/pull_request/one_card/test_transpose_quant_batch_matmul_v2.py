@@ -8,6 +8,7 @@ import torch_npu
 from benchmark_tqbmm_v2 import check_layout_graphs, layout_cases
 from tools.dsv4_a3_wo.benchmark_tqbmm import dynamic_qbmm_reference, qbmm_reference
 from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
+    WIDE_PERSISTENT,
     PreparedDynamicWoAV2,
     PreparedMacroTQBMMV2,
     PreparedTQBMMV2,
@@ -87,6 +88,15 @@ def test_macro_asymmetric_exact_replay(variant, shape):
 @pytest.mark.parametrize("shape", [(128, 1, 4096, 512), (129, 2, 1024, 259)])
 def test_macro_wide_direct_exact_replay(variant, shape):
     _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant.startswith("P"))
+
+
+@pytest.mark.parametrize("variant", WIDE_PERSISTENT)
+def test_macro_persistent_wide_exact_replay(variant):
+    # 13 x 4 tiles: one full pair per program plus a four-tile drain;
+    # both the paired phase and the drain include a padded N panel.
+    _check_macro_panel_replay(
+        1537, 1, 1024, 771, lambda plan: plan.bind_structure_probe(variant), raw=variant.startswith("P")
+    )
 
 
 @pytest.mark.parametrize("t", [512, 641])

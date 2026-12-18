@@ -529,3 +529,39 @@ python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timi
 `PWK*` 与 PK 比较 INT32 主体；`WKN*-on` 与 KN-on、A 比较完整 BF16 路径。
 如需同轮复测非对称方案，追加 PAK 和 AKN-on 到 `--structure-cases` 列表。
 上述名称也可直接用于 `--profile-targets`。
+
+## W512 常驻调度与跨输出块流水实验
+
+复用 PWK512 / WKN512-on 的 128×256×512 直接点积、NK 权重和两级流水配置。
+仅以下候选改变调度。每组启动 `min(24, tiles_per_group)` 个逻辑 program，按
+`pid + i * PROGRAMS` 分配输出块。这里的 24 是实验参数，不是 profiler 的 Block Num。
+
+| 调度 | INT32 | BF16 | 要比较的变化 |
+| --- | --- | --- | --- |
+| 基线 | PWK512 | WKN512-on | 每块一个 program |
+| R | PWK512R | WKN512R-on | 常驻循环，逐块处理 |
+| R2 | PWK512R2 | WKN512R2-on | 配对对照，拆出前块最后一次和后块第一次 dot |
+| F | PWK512F | WKN512F-on | 相比 R2，在前块最后一次 dot 前加载后块首个 X/W 面板 |
+| V | — | WKN512V-on | 相比 R2，启动后块第一次 dot 后再缩放并写回前块 |
+| FV | — | WKN512FV-on | 同时启用 F 和 V |
+
+只对两个完整轮次配对。T=8192、G=1、N=1024 时，24 个 program 每个处理 5 对，
+再由前 16 个 program 各处理 1 个尾块。不满两个完整轮次时只走逐块循环。
+每块重置 INT32 累加器，配对间不传递面板。V/FV 在源码中临时保留上一块 FP32 值；
+不显式申请全局 workspace。物理缓冲、溢出和流水重叠要用 IR 或设备时间线确认。
+在 `results.json` 的 `layout_abcd` 下检查 `persistent_schedule`、`logical_grid`、
+`pairs_per_program`、`unpaired_tiles_per_group`。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-persistent.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --structure-cases PWK512 PWK512R PWK512R2 PWK512F \
+    WKN512-on WKN512R-on WKN512R2-on WKN512F-on WKN512V-on WKN512FV-on \
+  --device "$DEVICE" --layer 0 --tp-size 8 --tp-rank 0 --tokens 8192 --seeds 0 1 \
+  --timing-mode graph --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+```
+
+先比较同一输出类型下 R 对基线、R2 对 R，再比较 F/V/FV 对 R2。
+计时前执行严格精度和改输入回放检查。初次验证可加 `--check-only`，另选输出目录。
+用 `--profile-targets` 采集独立候选；若 Block Num 和流水绝对时间为零，
+不要用逻辑 grid 推算实际核数或用零值判断没有执行。

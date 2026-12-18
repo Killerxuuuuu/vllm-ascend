@@ -156,12 +156,26 @@ def test_wide_direct_dot_exact_storage_and_traffic(shape, bk, prefix):
     _check_macro_kernel(shape, bk, False, True, probe=f"{prefix}{bk}")
 
 
+@pytest.mark.parametrize("probe", [
+    "PWK512R", "PWK512R2", "PWK512F",
+    "WKN512R", "WKN512R2", "WKN512F", "WKN512V", "WKN512FV",
+])
+@pytest.mark.parametrize("shape,programs", [((128, 1, 4096, 512), 1), ((257, 2, 1024, 515), 2)])
+def test_persistent_wide_exact_drain_and_order(shape, programs, probe):
+    _check_macro_kernel(shape, 512, False, True, probe=probe, programs=programs)
+
+
+@pytest.mark.parametrize("shape,programs", [((3, 1, 1024, 35), 1), ((129, 1, 1024, 769), 3)])
+def test_persistent_wide_short_and_partial_waves(shape, programs):
+    _check_macro_kernel(shape, 512, False, True, probe="WKN512FV", programs=programs)
+
+
 @pytest.mark.parametrize("t", [512, 641])
 def test_grouped_macro_full_and_ragged_windows(t):
     _check_macro_kernel((t, 1, 1024, 133), 1024, False, True, probe="KNGS")
 
 
-def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None):
+def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None, programs=None):
     t, g, k, n = shape
     asymmetric = probe in ("PA", "PAK", "AN", "AKN")
     wide = (probe or "").startswith(("PWK", "WKN"))
@@ -230,6 +244,8 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
             return V2Language.extract_slice(*args)
 
         def store(self, pointer, value, mask):
+            if programs:
+                events.append("store")
             tile_origins.append(int(pointer.offset[0, 0]))
             np.add.at(writes, pointer.offset[mask], 1)
             super().store(pointer, value, mask)
@@ -241,9 +257,33 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
     strides = tuple(s // v.itemsize for v in (x, w, sx, sw) for s in v.strides)
     mt, nt = Language.cdiv(t, bm), Language.cdiv(n, bn)
     for group in range(g):
-        for pid in range(mt * nt):
+        for pid in range(programs or mt * nt):
             kernels = load_kernel_namespace(BlockLanguage(pid, group))
-            if asymmetric:
+            if programs:
+                events.clear()
+                paired = not probe.endswith("R")
+                prefetch = probe.endswith(("F", "FV"))
+                defer = probe.endswith("V")
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent"](
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk, raw,
+                    programs, paired, prefetch, defer,
+                )
+                # Assert exact source ordering across the boundary, not just
+                # the total number of loads. Each panel is consumed once.
+                loads = [("load", (bm, bk)), ("load", (bn, bk))]
+                step = loads + ["dot"]
+                store = ["store"] if raw else ["scale", "scale", "store"]
+                middle = step * (k // bk - 1)
+                boundary = loads + (loads if prefetch else []) + ["dot"]
+                boundary += [] if defer else store
+                boundary += ([] if prefetch else loads) + ["dot"]
+                boundary += store if defer else []
+                pairs = mt * nt // (2 * programs) if paired else 0
+                count = len(range(pid, mt * nt, programs))
+                assert events == (middle + boundary + middle + store) * pairs + (
+                    middle + step + store
+                ) * (count - 2 * pairs)
+            elif asymmetric:
                 events.clear()
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric"](
                     *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, 128, 1024, bk, "K" in probe, raw,
@@ -271,6 +311,13 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
     expected = golden if raw else (golden.astype(np.float32) * sw[None]) * sx[:, :, None]
     np.testing.assert_array_equal(y, expected)
     np.testing.assert_array_equal(writes, 1)
+    if programs:
+        assert tile_origins == [
+            (tile // nt * bm * g + group) * n + tile % nt * bn
+            for group in range(g)
+            for pid in range(programs)
+            for tile in range(pid, mt * nt, programs)
+        ]
     if probe in ("KNG", "KNGS"):
         assert tile_origins == [
             (row * bm * g + group) * n + col * bn
@@ -513,6 +560,7 @@ def v2_host(host):
                 "_widen_macro_panels",
                 "_pack_nk_panels",
                 "wide_dot_tile",
+                "wide_schedule",
                 "transpose_quant_batch_matmul_v2",
             )
         )
@@ -697,6 +745,47 @@ def test_wide_binding_reuses_panels_and_checks_grid(host, monkeypatch, probe):
     wide.fmt = 29
     with pytest.raises(ValueError, match="AN packed_weight format=29"):
         plan.bind_structure_probe("AN")
+
+
+@pytest.mark.parametrize("prefix,mode", [
+    ("PWK", "R"), ("PWK", "R2"), ("PWK", "F"),
+    ("WKN", "R"), ("WKN", "R2"), ("WKN", "F"), ("WKN", "V"), ("WKN", "FV"),
+])
+def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, prefix, mode):
+    module, backend = v2_host(host)
+    module.torch.int32 = "i32"
+    module._transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent = backend
+    module._transpose_quant_batch_matmul_v2_kernel_macro_probe = backend
+    x, w = backend.tensor((8192, 1, 4096), "i8"), backend.tensor((1, 4096, 1024), "i8")
+    sx, sw = backend.tensor((8192, 1), "f32"), backend.tensor((1, 1024), "f32")
+    narrow = backend.tensor((1, 8, 4096, 128), "i8")
+    wide = backend.tensor((1, 4, 4096, 256), "i8")
+    nk = backend.tensor((32, 256, 512), "i8")
+    copies = []
+    monkeypatch.setattr(module, "_pack_macro_weight", lambda *_: narrow)
+    monkeypatch.setattr(module, "_widen_macro_panels", lambda src: copies.append(src) or wide)
+    monkeypatch.setattr(module, "_pack_nk_panels", lambda src, bk: copies.append((src, bk)) or nk)
+    plan = module.PreparedMacroTQBMMV2(
+        x, w, sx, sw, block_shape=(128, 128, 128), num_stages=2, tile_major_weight=True
+    )
+    for invalid in ("PWK512V", "WKN256R", "WKN512VF"):
+        with pytest.raises(ValueError, match="Unknown macro"):
+            plan.bind_structure_probe(invalid)
+    variant = f"{prefix}512{mode}"
+    assert module.wide_schedule(variant, 5)["PROGRAMS"] == 5
+    run = plan.bind_structure_probe(variant)
+    assert not backend.launches
+    out = run()
+    assert out is run() and (out is plan.output) == (prefix == "WKN")
+    assert copies == [narrow, (wide, 512)]
+    for grid, args, options in backend.launches:
+        assert grid == (24, 1) and args[1] is nk and args[4] is out
+        assert options == dict(
+            BM=128, BN=256, BK=512, PROGRAMS=24, PAIR=mode != "R", PREFETCH="F" in mode,
+            DEFER_STORE="V" in mode, RAW_INT=prefix == "PWK", num_stages=2,
+        )
+    plan.bind_structure_probe(f"{prefix}512")()
+    assert backend.launches[-1][0] == (256, 1)
 
 
 def test_pk_binds_nk_once_and_reuses_int32_output(host, monkeypatch):

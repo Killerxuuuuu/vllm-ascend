@@ -340,6 +340,8 @@ def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, targ
             suffix = "" if target == "I" else "_probe"
             if target in ("PA", "PAK", "AN-on", "AKN-on"):
                 suffix += "_asymmetric"
+            elif target.startswith(("PWK512", "WKN512")) and target not in ("PWK512", "WKN512-on"):
+                suffix += "_persistent"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
             runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
         return {}

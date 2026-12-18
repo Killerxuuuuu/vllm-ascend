@@ -23,8 +23,13 @@ GROUP_SIZE_M = 4
 L0_PAIR_CONTROL_TILE = (128, 128, 128)
 L0_PAIR_PANEL_K = 512
 L0_QUAD_PANEL_K = 1024
-# Opt-in probes only: one 128 KiB INT32 accumulator, no second live output tile.
+# Opt-in probes only: 128 KiB per INT32 accumulator.
 WIDE_MN = (128, 256)
+WIDE_PROGRAMS = 24
+WIDE_PERSISTENT = (
+    "PWK512R", "PWK512R2", "PWK512F",
+    "WKN512R", "WKN512R2", "WKN512F", "WKN512V", "WKN512FV",
+)
 ASYM_TILE = (*WIDE_MN, 128)
 ASYM_A_K = 1024
 ASYM_B_K = 256
@@ -35,9 +40,21 @@ def wide_dot_tile(variant):
     """Return the source dot shape for the opt-in, symmetric wide-N probes."""
     if variant in ("PWK256", "WKN256"):
         return (*WIDE_MN, 256)
-    if variant in ("PWK512", "WKN512"):
+    if variant in ("PWK512", "WKN512") or variant in WIDE_PERSISTENT:
         return (*WIDE_MN, 512)
     return None
+
+
+def wide_schedule(variant, tiles_per_group):
+    """Static launch options shared by the binding and the benchmark report."""
+    if variant not in WIDE_PERSISTENT:
+        return None
+    return dict(
+        PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
+        PAIR=not variant.endswith("R"),
+        PREFETCH=variant.endswith(("F", "FV")),
+        DEFER_STORE=variant.endswith("V"),
+    )
 
 
 @triton.jit
@@ -532,6 +549,109 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
 
 
 @triton.jit
+def _v2_wide_load(
+    x, w, tile, step, T: tl.constexpr, K: tl.constexpr, NT: tl.constexpr,
+    SXT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    # X is unit-stride along K; packed W is [Nt, K/BK, BN, BK] per group.
+    ap = tl.make_block_ptr(x, (T, K), (SXT, 1), (tile // NT * BM, step * BK), (BM, BK), (1, 0))
+    panel = w + (tile % NT).to(tl.int64) * K * BN
+    bp = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (step * BN, 0), (BN, BK), (1, 0))
+    if T % BM == 0:
+        a = tl.load(ap)
+    else:
+        a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+    return a, tl.load(bp)
+
+
+@triton.jit
+def _v2_wide_reduce(
+    x, w, tile, acc, BEGIN: tl.constexpr, END: tl.constexpr,
+    T: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, SXT: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    for step in range(BEGIN, END):
+        a, b = _v2_wide_load(x, w, tile, step, T, K, NT, SXT, BM, BN, BK)
+        acc = tl.dot(a, tl.trans(b), acc, out_dtype=tl.int32)
+    return acc
+
+
+@triton.jit
+def _v2_wide_store(
+    sx, sw, y, tile, acc, T: tl.constexpr, G: tl.constexpr, N: tl.constexpr, NT: tl.constexpr,
+    SSXT: tl.constexpr, SSWN: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, RAW_INT: tl.constexpr,
+):
+    rows = (tile // NT * BM).to(tl.int64) + tl.arange(0, BM)
+    cols = (tile % NT * BN).to(tl.int64) + tl.arange(0, BN)
+    out = y + rows[:, None] * G * N + cols[None, :]
+    valid = (rows[:, None] < T) & (cols[None, :] < N)
+    if RAW_INT:
+        tl.store(out, acc, mask=valid)
+    else:
+        ws = tl.load(sw + cols * SSWN, mask=cols < N, other=0)
+        xs = tl.load(sx + rows * SSXT, mask=rows < T, other=0)
+        result = (acc.to(tl.float32) * ws[None, :]) * xs[:, None]
+        tl.store(out, result.to(y.dtype.element_ty), mask=valid)
+
+
+@triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, RAW_INT: tl.constexpr,
+    PROGRAMS: tl.constexpr, PAIR: tl.constexpr, PREFETCH: tl.constexpr, DEFER_STORE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    group = tl.program_id(1).to(tl.int64)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    tiles: tl.constexpr = ((T + BM - 1) // BM) * nt
+    steps: tl.constexpr = K // BK
+    pair_end: tl.constexpr = tiles // (2 * PROGRAMS) * (2 * PROGRAMS) if PAIR else 0
+    x = x_ptr + group * SXG
+    w = w_ptr + group * nt * K * BN
+    sx = sx_ptr + group * SSXG
+    sw = sw_ptr + group * SSWG
+    y = y_ptr + group * N
+
+    # Only pair complete waves. No panel, pending store or accumulator crosses
+    # an outer loop backedge, and there is no speculative load past the grid.
+    if pair_end:
+        for wave in range(0, pair_end, 2 * PROGRAMS):
+            tile = pid + wave
+            nxt = tile + PROGRAMS
+            acc = tl.zeros((BM, BN), dtype=tl.int32)
+            acc = _v2_wide_reduce(x, w, tile, acc, 0, steps - 1, T, K, nt, SXT, BM, BN, BK)
+            a, b = _v2_wide_load(x, w, tile, steps - 1, T, K, nt, SXT, BM, BN, BK)
+            if PREFETCH:
+                next_a, next_b = _v2_wide_load(x, w, nxt, 0, T, K, nt, SXT, BM, BN, BK)
+            acc = tl.dot(a, tl.trans(b), acc, out_dtype=tl.int32)
+            if DEFER_STORE:
+                # Let the previous tile leave INT32 before starting the next
+                # reduction. Only the scale and store are delayed, not K sums.
+                pending = acc.to(tl.float32)
+            else:
+                _v2_wide_store(sx, sw, y, tile, acc, T, G, N, nt, SSXT, SSWN, BM, BN, RAW_INT)
+            if not PREFETCH:
+                next_a, next_b = _v2_wide_load(x, w, nxt, 0, T, K, nt, SXT, BM, BN, BK)
+            other = tl.zeros((BM, BN), dtype=tl.int32)
+            other = tl.dot(next_a, tl.trans(next_b), other, out_dtype=tl.int32)
+            if DEFER_STORE:
+                _v2_wide_store(sx, sw, y, tile, pending, T, G, N, nt, SSXT, SSWN, BM, BN, RAW_INT)
+            other = _v2_wide_reduce(x, w, nxt, other, 1, steps, T, K, nt, SXT, BM, BN, BK)
+            _v2_wide_store(sx, sw, y, nxt, other, T, G, N, nt, SSXT, SSWN, BM, BN, RAW_INT)
+
+    # R runs this loop alone. R2/F/V/FV drain up to two unpaired waves here.
+    if pair_end < tiles:
+        for offset in range(pair_end, tiles - pid, PROGRAMS):
+            tail = pid + offset
+            last = tl.zeros((BM, BN), dtype=tl.int32)
+            last = _v2_wide_reduce(x, w, tail, last, 0, steps, T, K, nt, SXT, BM, BN, BK)
+            _v2_wide_store(sx, sw, y, tail, last, T, G, N, nt, SSXT, SSWN, BM, BN, RAW_INT)
+
+
+@triton.jit
 def _transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric(
     x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
     T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
@@ -723,6 +843,18 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
                 )
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
+        schedule = wide_schedule(variant, grid[0])
+        if schedule:
+            persistent_grid = (schedule["PROGRAMS"], g)
+
+            def run_persistent():
+                _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent[persistent_grid](
+                    *arguments, BM=bm, BN=bn, BK=bk, RAW_INT=raw, num_stages=self._num_stages, **schedule
+                )
+                return output
+
+            return run_persistent
+
         if asymmetric:
 
             def run_asymmetric():
