@@ -477,3 +477,31 @@ done
 `matmul_us` 是单次矩阵乘任务的平均时长，不是整张图的延迟。每项计划采集 16 次调用。
 `check_tasks` 表示记录异常或不能一一匹配，`partial_coverage` 表示部分计数器未覆盖全部调用，
 `not_observed` 表示未观测到请求的计数器。空白不是零；可查对应目录的 `focus.json` 核对。
+
+## A3 非对称 panel 实验：PA / PAK / AN-on / AKN-on
+
+仅通过结构实验入口启用，不改变服务、I、PK 或 KN-on 的分派。每个 program 计算一个
+128×256 输出块。在每轮 K=1024 内，加载一次 128×1024 的 X 和四次 256×256 的 W，
+每个 W 块配合 X 的两个 K=128 切片做两次 INT32 累加。K 必须是 1024 的倍数；
+T 尾部补零，N 尾部在绑定时补齐，写回时屏蔽尾部。两种 W 都从原始 128 列快照重新打包一次。
+
+| 权重面板顺序 | INT32 诊断 | BF16 融合（自动 sub-block 绑定开启） |
+| --- | --- | --- |
+| [K, N] | PA | AN-on |
+| [N, K]，按 K=256 分段，dot 前转置 | PAK | AKN-on |
+
+T=8192、G=1、K=4096、N=1024 时，逻辑输入读取为 X 128 MiB + W 256 MiB，
+旧 128×128 方案为 X 256 MiB + W 256 MiB。单个累加块从 64 KiB 增至 128 KiB。
+这是源码层面的读量和容量模型；实际是否生成 LOAD3D、是否重复搬运、是否能编译和重叠需要 A3 验证。
+原先为 PK 预存的 NK 面板按 K=1024 分块，不能直接传给 PAK/AKN-on。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-asym.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --structure-cases P0 PK PA PAK KN-on AN-on AKN-on --tokens 8192 --seeds 0 1 \
+  --device npu:0 --layer 0 --tp-size 8 --tp-rank 0 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 1200
+```
+
+仅将 PA/PAK 同 P0、PK 比较。AN-on 和 AKN-on 在同轮对比 KN-on、A、B；
+只有 BF16 的 `A_over_probe > 1` 表示该候选快于拼接。每个 worker 均先验证精度和改输入回放。

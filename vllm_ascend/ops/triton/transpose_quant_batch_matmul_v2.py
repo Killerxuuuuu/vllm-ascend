@@ -23,6 +23,11 @@ GROUP_SIZE_M = 4
 L0_PAIR_CONTROL_TILE = (128, 128, 128)
 L0_PAIR_PANEL_K = 512
 L0_QUAD_PANEL_K = 1024
+# Opt-in probes only: one 128 KiB INT32 accumulator, no second live output tile.
+ASYM_TILE = (128, 256, 128)
+ASYM_A_K = 1024
+ASYM_B_K = 256
+ASYM_PROBES = ("PA", "PAK", "AN", "AKN")
 
 
 @triton.jit
@@ -516,6 +521,74 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
                 tl.store(out, result.to(y_ptr.dtype.element_ty), mask=(rows[:, None] < T) & (cols[None, :] < N))
 
 
+@triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, DOT_K: tl.constexpr,
+    AK: tl.constexpr, BK: tl.constexpr, PANEL_NK: tl.constexpr, RAW_INT: tl.constexpr,
+):
+    # A single program owns all K reductions for a 128x256 output. The static
+    # slices express reuse, not a promise of a particular MTE1 instruction.
+    pid = tl.program_id(0)
+    group = tl.program_id(1).to(tl.int64)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    m0 = (pid // nt) * BM
+    n0 = (pid % nt) * BN
+    a0 = tl.make_block_ptr(x_ptr + group * SXG, (T, K), (SXT, SXK), (m0, 0), (BM, AK), (1, 0))
+    panel = w_ptr + (group * nt + pid % nt) * K * BN
+    if PANEL_NK:
+        b0 = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (0, 0), (BN, BK), (1, 0))
+    else:
+        b0 = tl.make_block_ptr(panel, (K, BN), (BN, 1), (0, 0), (BK, BN), (1, 0))
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for step in range(K // AK):
+        ap = tl.advance(a0, (0, step * AK))
+        if T % BM == 0:
+            a = tl.load(ap)
+        else:
+            a = tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+        for part in tl.static_range(AK // BK):
+            if PANEL_NK:
+                b = tl.load(tl.advance(b0, ((step * (AK // BK) + part) * BN, 0)))
+            else:
+                b = tl.load(tl.advance(b0, (step * AK + part * BK, 0)))
+            for micro in tl.static_range(BK // DOT_K):
+                lhs = extract_slice(a, (0, part * BK + micro * DOT_K), (BM, DOT_K), (1, 1))
+                if PANEL_NK:
+                    rhs = tl.trans(extract_slice(b, (0, micro * DOT_K), (BN, DOT_K), (1, 1)))
+                else:
+                    rhs = extract_slice(b, (micro * DOT_K, 0), (DOT_K, BN), (1, 1))
+                acc = tl.dot(lhs, rhs, acc, out_dtype=tl.int32)
+
+    rows = m0.to(tl.int64) + tl.arange(0, BM)
+    cols = n0.to(tl.int64) + tl.arange(0, BN)
+    out = y_ptr + (rows[:, None] * G + group) * N + cols[None, :]
+    valid = (rows[:, None] < T) & (cols[None, :] < N)
+    if RAW_INT:
+        tl.store(out, acc, mask=valid)
+    else:
+        sw = tl.load(sw_ptr + group * SSWG + cols * SSWN, mask=cols < N, other=0)
+        sx = tl.load(sx_ptr + rows * SSXT + group * SSXG, mask=rows < T, other=0)
+        result = (acc.to(tl.float32) * sw[None, :]) * sx[:, None]
+        tl.store(out, result.to(y_ptr.dtype.element_ty), mask=valid)
+
+
+def _widen_macro_panels(packed):
+    """Join adjacent 128-column snapshots once, preserving their zero-padded tails."""
+    groups, panels, inner, width = packed.shape
+    wide = (panels + 1) // 2
+    result = packed.new_empty((groups * wide * inner * 2 * width,)).reshape(groups, wide, inner, 2 * width)
+    result[..., :width].copy_(packed[:, ::2])
+    if panels > 1:
+        result[:, : panels // 2, :, width:].copy_(packed[:, 1::2])
+    if panels % 2:
+        result[:, -1, :, width:].zero_()
+    return result
+
+
 def _pack_nk_panels(packed, bk):
     """Pack padded [G, Nt, K, BN] as [G * Nt * (K/BK), BN, BK] outside capture."""
     groups, nt, inner, bn = packed.shape
@@ -606,8 +679,9 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
 
     def bind_structure_probe(self, variant):
-        """P1/PK: INT32. K: NK panels. N: direct store. G: grouped rows. S: early scale loads."""
-        if variant not in ("P1", "PK", "K", "N", "KN", "KNG", "KNS", "KNGS"):
+        """P: raw INT32. A: asymmetric panels. K: NK layout. N: direct store. G/S: grouping/early scales."""
+        asymmetric = variant in ASYM_PROBES
+        if not asymmetric and variant not in ("P1", "PK", "K", "N", "KN", "KNG", "KNS", "KNGS"):
             raise ValueError("Unknown macro structure probe")
         self.bind_l0_quad()  # Same layout, block-size and divisibility guards as I.
         x, packed, sx, sw, output, t, g, k, n, *strides = self._arguments
@@ -615,10 +689,16 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         bm, bn, _ = self._block_shape
         if not k or not t:
             raise ValueError("Structure probes require nonempty T and K")
+        if asymmetric:
+            bm, bn, dot_k = ASYM_TILE
+            if n > (1 << 31) - bn:
+                raise ValueError("Asymmetric column tile exceeds the signed 32-bit offset range")
+            bk = ASYM_B_K
+            packed = _widen_macro_panels(packed)
         panel_nk = "K" in variant
         if panel_nk:
             packed = _pack_nk_panels(packed, bk)
-        raw = variant in ("P1", "PK")
+        raw = variant.startswith("P")
         if raw:
             output = torch.empty((t, g, n), device=x.device, dtype=torch.int32)
         for name, buf in (("packed_weight", packed), ("output", output)):
@@ -630,6 +710,18 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
                 )
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
+        if asymmetric:
+            grid = (triton.cdiv(t, bm) * triton.cdiv(n, bn), g)
+
+            def run_asymmetric():
+                _transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric[grid](
+                    *arguments, BM=bm, BN=bn, DOT_K=dot_k, AK=ASYM_A_K, BK=bk,
+                    PANEL_NK=panel_nk, RAW_INT=raw, num_stages=self._num_stages,
+                )
+                return output
+
+            return run_asymmetric
+
         direct = "N" in variant
         group_m = GROUP_SIZE_M if "G" in variant else 1
         early_scales = "S" in variant

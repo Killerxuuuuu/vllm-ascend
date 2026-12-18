@@ -316,7 +316,7 @@ def test_exact_profile_targets_isolate_workers_and_allow_retries(tmp_path, capsy
     assert not (tmp_path / "unused").exists()
 
 
-@pytest.mark.parametrize("target", ["B", "I", "KN-on", "PK", "P0", "KNGS-on"])
+@pytest.mark.parametrize("target", ["B", "I", "KN-on", "PK", "P0", "KNGS-on", "PA", "PAK", "AN-on", "AKN-on"])
 def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, target):
     args = runner.parse_args([
         "--worker", "--quant-model", ".", "--output", str(tmp_path), "--tokens", "8192", "--seeds", "0",
@@ -328,6 +328,8 @@ def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, targ
         if target not in ("B", "P0"):
             ir = tmp_path / "kernel.mlir"
             suffix = "" if target == "I" else "_probe"
+            if target in ("PA", "PAK", "AN-on", "AKN-on"):
+                suffix += "_asymmetric"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
             runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
         return {}

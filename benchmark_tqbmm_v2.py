@@ -27,8 +27,11 @@ L0_PAIR_CASE = "v2_macro_l0_pair"
 L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
-RAW_CASES = ("P0", "P1", "PK")
-STRUCTURE_CASES = (*RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on")
+RAW_CASES = ("P0", "P1", "PK", "PA", "PAK")
+STRUCTURE_CASES = (
+    *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
+    "AN-on", "AKN-on",
+)
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
 
@@ -71,7 +74,7 @@ def parse_args(argv=None):
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
-        help="A/B/I + probe. P0/P1/PK raw INT32 (native/I/K), K transposed panels, N direct store, KN both.",
+        help="A/B/I + probe. P* raw INT32. PA/PAK and AN-on/AKN-on use 128x256 asymmetric panels (K: NK layout).",
     )
     parser.add_argument(
         "--profile-targets", nargs="+", choices=(*PROFILE_CONTROLS, *STRUCTURE_CASES),
@@ -99,7 +102,9 @@ def parse_args(argv=None):
         "--l0-quad", action="store_true", help="With --l0-panel-ab, also time I: K=1024 on H's buffers."
     )
     parser.add_argument("--w-lookahead", action="store_true", help="Add J alongside I; pre-load the next W panel.")
-    parser.add_argument("--macro-bind-off", action="store_true", help="A3 diagnostic: disable sub-block binding only for macro JITs.")
+    parser.add_argument(
+        "--macro-bind-off", action="store_true", help="A3 diagnostic: disable sub-block binding only for macro JITs."
+    )
     parser.add_argument(
         "--profile-metric",
         choices=("PipeUtilization", "MemoryAccess", "L2Cache"),
@@ -368,6 +373,10 @@ def worker(args):
     from tools.dsv4_a3_wo.qbmm_probe import error_metrics
     from vllm_ascend.ops.triton.transpose_quant_batch_matmul import PreparedDynamicWoA, PreparedTQBMM
     from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
+        ASYM_A_K,
+        ASYM_B_K,
+        ASYM_PROBES,
+        ASYM_TILE,
         L0_PAIR_CONTROL_TILE,
         L0_PAIR_PANEL_K,
         L0_QUAD_PANEL_K,
@@ -457,6 +466,12 @@ def worker(args):
                         probe=probe, target=target, probe_dtype="int32" if probe in RAW_CASES else "bfloat16",
                         macro_control_shape=L0_PAIR_CONTROL_TILE, dot_k=L0_QUAD_PANEL_K, num_stages=2,
                     )
+                    if probe.split("-")[0] in ASYM_PROBES:
+                        layout_metadata.update(
+                            probe_tile=ASYM_TILE, dot_k=ASYM_TILE[2], a_panel_k=ASYM_A_K, b_panel_k=ASYM_B_K,
+                            weight_panel="NK" if "K" in probe else "KN",
+                            predicted_probe=tile_cost(tokens, groups, inner, columns, *ASYM_TILE),
+                        )
                 else:
                     prequantized[TILE_MAJOR_CASE] = g_plan
                     prequantized[L0_PAIR_CASE] = g_plan.bind_l0_pair()
@@ -466,7 +481,9 @@ def worker(args):
                         h_dot_k=L0_PAIR_PANEL_K,
                         num_stages=2,
                         predicted_g=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE),
-                        predicted_h=tile_cost(tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_PAIR_PANEL_K),
+                        predicted_h=tile_cost(
+                            tokens, groups, inner, columns, *L0_PAIR_CONTROL_TILE[:2], L0_PAIR_PANEL_K
+                        ),
                     )
                 if args.l0_quad:
                     prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
@@ -615,7 +632,9 @@ def worker(args):
                     raw = {key: {target: values.pop(target)} for key, values in measured.items()}
                     timings[mode] = {"prequantized": measured, "raw_int32": raw}
                 else:
-                    timings[mode] = {domain: measure(functions, args, elapsed_ms) for domain, functions in domains.items()}
+                    timings[mode] = {
+                        domain: measure(functions, args, elapsed_ms) for domain, functions in domains.items()
+                    }
         return {
             "v2_experiment": "passed",
             "T": tokens,
@@ -813,7 +832,7 @@ def bindoff_worker(args):
                 kind = "probe" if is_probe else "control"
                 seen.add(kind)
                 prefix = "--enable-auto-bind-sub-block="
-                if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe in ("P1", "PK")):
+                if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe in RAW_CASES):
                     raise RuntimeError("Missing macro sub-block compiler flag")
                 cmd = [prefix + str(enabled) if str(s).startswith(prefix) else s for s in cmd]
                 calls.append([str(s) for s in cmd])
@@ -826,9 +845,12 @@ def bindoff_worker(args):
         return original(*pos, **kw)
 
     # A default-cache hit would bypass the hook and invalidate this comparison.
-    with tempfile.TemporaryDirectory(prefix="macro-jit-", dir=args.output) as cache:
-        with patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}), patch.object(subprocess, "run", run):
-            report = worker(args)
+    with (
+        tempfile.TemporaryDirectory(prefix="macro-jit-", dir=args.output) as cache,
+        patch.dict(os.environ, {"TRITON_CACHE_DIR": cache}),
+        patch.object(subprocess, "run", run),
+    ):
+        report = worker(args)
     if (not args.profile_metric or not probe or probe == "I") and "control" not in seen:
         raise RuntimeError("No bind-off macro compile observed")
     if probe and probe not in (*PROFILE_CONTROLS, "P0") and "probe" not in seen:

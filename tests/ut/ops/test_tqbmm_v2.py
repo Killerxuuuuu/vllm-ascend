@@ -143,6 +143,12 @@ def test_macro_structure_probe_exact_storage_and_traffic(shape, probe):
     _check_macro_kernel(shape, 1024, False, True, probe=probe)
 
 
+@pytest.mark.parametrize("shape", [(128, 1, 4096, 256), (129, 2, 1024, 259)])
+@pytest.mark.parametrize("probe", ["PA", "PAK", "AN", "AKN"])
+def test_asymmetric_exact_dots_and_panel_traffic(shape, probe):
+    _check_macro_kernel(shape, 256, False, True, probe=probe)
+
+
 @pytest.mark.parametrize("t", [512, 641])
 def test_grouped_macro_full_and_ragged_windows(t):
     _check_macro_kernel((t, 1, 1024, 133), 1024, False, True, probe="KNGS")
@@ -150,7 +156,9 @@ def test_grouped_macro_full_and_ragged_windows(t):
 
 def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None):
     t, g, k, n = shape
-    bm = bn = 128
+    asymmetric = probe in ("PA", "PAK", "AN", "AKN")
+    raw = probe in ("P1", "PK", "PA", "PAK")
+    bm, bn = 128, 256 if asymmetric else 128
     rng = np.random.default_rng(17)
     x_buf = rng.integers(-128, 128, (t, g, k + 2), dtype=np.int8)
     x = x_buf[:, :, 1:-1]
@@ -162,12 +170,12 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
         nt = Language.cdiv(n, bn)
         # Independent physical layout oracle, including N padding in the last panel.
         w_buf = np.pad(w, ((0, 0), (0, 0), (0, nt * bn - n))).reshape(g, k, nt, bn).swapaxes(1, 2).copy(order="C")
-        if probe in ("K", "KN", "PK", "KNG", "KNS", "KNGS"):
+        if probe in ("K", "KN", "PK", "KNG", "KNS", "KNGS", "PAK", "AKN"):
             w_buf = w_buf.reshape(g, nt, k // bk, bk, bn).swapaxes(-1, -2).copy(order="C")
     sx = rng.random((t, g), dtype=np.float32)
     sw = rng.random((g, n), dtype=np.float32)
     y = np.full((t, g, n), np.nan, dtype=np.float32)
-    if probe in ("P1", "PK"):
+    if raw:
         y = np.zeros((t, g, n), dtype=np.int32)
     reads = {"x": 0, "w": 0}
     writes = np.zeros(y.size, dtype=np.int32)
@@ -190,13 +198,22 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
             if isinstance(pointer, Pointer):
                 events.append("scale")
                 return super().load(pointer, mask, other)
-            events.append("panel")
+            if asymmetric:
+                events.append(("load", pointer.block))
+            else:
+                events.append("panel")
             i, j = [offset + np.arange(size) for offset, size in zip(pointer.offsets, pointer.block)]
             valid = (i[:, None] < pointer.shape[0]) & (j[None, :] < pointer.shape[1])
             assert valid.all() or (boundary_check == (0, 1) and padding_option == "zero")
             reads["x" if np.shares_memory(pointer.base.storage, x_buf) else "w"] += valid.sum()
             addresses = pointer.base + i[:, None] * pointer.strides[0] + j[None, :] * pointer.strides[1]
             return super().load(addresses, valid, 0)
+
+        def dot(self, a, b, acc, out_dtype):
+            if asymmetric:
+                assert a.shape == (128, 128) and b.shape == (128, 256)
+                events.append("dot")
+            return super().dot(a, b, acc, out_dtype=out_dtype)
 
         def store(self, pointer, value, mask):
             tile_origins.append(int(pointer.offset[0, 0]))
@@ -212,7 +229,14 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
     for group in range(g):
         for pid in range(mt * nt):
             kernels = load_kernel_namespace(BlockLanguage(pid, group))
-            if probe:
+            if asymmetric:
+                events.clear()
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric"](
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, 128, 1024, bk, "K" in probe, raw,
+                )
+                per_panel = [("load", (128, 1024))] + [("load", (256, 256)), "dot", "dot"] * 4
+                assert events == per_panel * (k // 1024) + ([] if raw else ["scale", "scale"])
+            elif probe:
                 events.clear()
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe"](
                     *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk,
@@ -227,7 +251,7 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
                     *pointers, t, g, k, n, *strides, bm, bn, bk, tile_major, w_lookahead
                 )
     golden = np.einsum("tgk,gkn->tgn", x.astype(np.int64), w.astype(np.int64))
-    expected = golden if probe in ("P1", "PK") else (golden.astype(np.float32) * sw[None]) * sx[:, :, None]
+    expected = golden if raw else (golden.astype(np.float32) * sw[None]) * sx[:, :, None]
     np.testing.assert_array_equal(y, expected)
     np.testing.assert_array_equal(writes, 1)
     if probe in ("KNG", "KNGS"):
@@ -469,6 +493,7 @@ def v2_host(host):
                 "_v2_programs",
                 "_launch_v2",
                 "_pack_macro_weight",
+                "_widen_macro_panels",
                 "_pack_nk_panels",
                 "transpose_quant_batch_matmul_v2",
             )
@@ -578,6 +603,9 @@ def test_macro_pack_matches_physical_panels(host, n, transposed):
     if not transposed:
         w = w.copy(order="C")
     packed = module._pack_macro_weight(w.view(HostArray), bn)
+    wide = module._widen_macro_panels(packed)
+    np.testing.assert_array_equal(wide, module._pack_macro_weight(w.view(HostArray), 2 * bn))
+    assert wide.flags.c_contiguous and not np.shares_memory(wide, packed)
     assert packed.shape == (g, (n + bn - 1) // bn, k, bn)
     assert not np.shares_memory(packed, w) and packed.flags.c_contiguous
     for panel in range(packed.shape[1]):
@@ -608,6 +636,37 @@ def test_pack_nk_panels(host, groups, nt, k, bn, bk):
     assert not np.shares_memory(packed, panels)
     expected = panels.reshape(groups, nt, k // bk, bk, bn).swapaxes(-1, -2)
     assert packed.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("probe", ["PA", "PAK", "AN", "AKN"])
+def test_asymmetric_binding_reuses_panels_and_checks_grid(host, monkeypatch, probe):
+    module, backend = v2_host(host)
+    module.torch.int32 = "i32"
+    module._transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric = backend
+    x, w = backend.tensor((129, 2, 4096), "i8"), backend.tensor((2, 4096, 513), "i8")
+    sx, sw = backend.tensor((129, 2), "f32"), backend.tensor((2, 513), "f32")
+    narrow = backend.tensor((2, 5, 4096, 128), "i8")
+    wide = backend.tensor((2, 3, 4096, 256), "i8")
+    nk = backend.tensor((96, 256, 256), "i8")
+    copies = []
+    monkeypatch.setattr(module, "_pack_macro_weight", lambda *_: narrow)
+    monkeypatch.setattr(module, "_widen_macro_panels", lambda source: copies.append(source) or wide)
+    monkeypatch.setattr(module, "_pack_nk_panels", lambda source, bk: copies.append((source, bk)) or nk)
+    plan = module.PreparedMacroTQBMMV2(
+        x, w, sx, sw, block_shape=(128, 128, 128), num_stages=2, tile_major_weight=True
+    )
+    run = plan.bind_structure_probe(probe)
+    out = run()
+    assert out is run()
+    assert (out is plan.output) == (not probe.startswith("P"))
+    assert copies == ([narrow, (wide, 256)] if "K" in probe else [narrow])
+    for grid, args, options in backend.launches:
+        assert grid == (6, 2) and args[1] is (nk if "K" in probe else wide) and args[4] is out
+        assert options == dict(BM=128, BN=256, DOT_K=128, AK=1024, BK=256, PANEL_NK="K" in probe,
+                               RAW_INT=probe.startswith("P"), num_stages=2)
+    wide.fmt = 29
+    with pytest.raises(ValueError, match="AN packed_weight format=29"):
+        plan.bind_structure_probe("AN")
 
 
 def test_pk_binds_nk_once_and_reuses_int32_output(host, monkeypatch):
