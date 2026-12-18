@@ -27,10 +27,10 @@ L0_PAIR_CASE = "v2_macro_l0_pair"
 L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
-RAW_CASES = ("P0", "P1", "PK", "PA", "PAK")
+RAW_CASES = ("P0", "P1", "PK", "PA", "PAK", "PWK256", "PWK512")
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
-    "AN-on", "AKN-on",
+    "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
 )
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
@@ -74,7 +74,7 @@ def parse_args(argv=None):
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
-        help="A/B/I + probe. P* raw INT32. PA/PAK and AN-on/AKN-on use 128x256 asymmetric panels (K: NK layout).",
+        help="A/B/I + probe. P* raw INT32. 128x256: PA/AN asymmetric; PWK/WKN direct NK dots with K=256 or 512.",
     )
     parser.add_argument(
         "--profile-targets", nargs="+", choices=(*PROFILE_CONTROLS, *STRUCTURE_CASES),
@@ -384,6 +384,7 @@ def worker(args):
         PreparedMacroTQBMMV2,
         PreparedTQBMMV2,
         V2Config,
+        wide_dot_tile,
     )
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -445,6 +446,7 @@ def worker(args):
                 )
                 if args.structure_cases:
                     probe = args.structure_cases[0]
+                    variant = probe.split("-")[0]
                     if not args.profile_metric or probe == "I":
                         prequantized[L0_QUAD_CASE] = g_plan.bind_l0_quad()
                     if probe in PROFILE_CONTROLS:
@@ -458,7 +460,7 @@ def worker(args):
                             return torch_npu.npu_quant_matmul(q2, w2, unit_scale, output_dtype=torch.int32).unsqueeze(1)
                     else:
                         target = "v2_probe_" + probe
-                        candidate = g_plan.bind_structure_probe(probe.split("-")[0])
+                        candidate = g_plan.bind_structure_probe(variant)
                         if probe not in RAW_CASES:
                             prequantized[target] = candidate
                     layout_metadata.update(
@@ -466,11 +468,14 @@ def worker(args):
                         probe=probe, target=target, probe_dtype="int32" if probe in RAW_CASES else "bfloat16",
                         macro_control_shape=L0_PAIR_CONTROL_TILE, dot_k=L0_QUAD_PANEL_K, num_stages=2,
                     )
-                    if probe.split("-")[0] in ASYM_PROBES:
+                    wide = wide_dot_tile(variant)
+                    if variant in ASYM_PROBES or wide:
+                        tile = wide or ASYM_TILE
                         layout_metadata.update(
-                            probe_tile=ASYM_TILE, dot_k=ASYM_TILE[2], a_panel_k=ASYM_A_K, b_panel_k=ASYM_B_K,
+                            probe_tile=tile, dot_k=tile[2],
+                            a_panel_k=tile[2] if wide else ASYM_A_K, b_panel_k=tile[2] if wide else ASYM_B_K,
                             weight_panel="NK" if "K" in probe else "KN",
-                            predicted_probe=tile_cost(tokens, groups, inner, columns, *ASYM_TILE),
+                            predicted_probe=tile_cost(tokens, groups, inner, columns, *tile),
                         )
                 else:
                     prequantized[TILE_MAJOR_CASE] = g_plan

@@ -505,3 +505,27 @@ python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timi
 
 仅将 PA/PAK 同 P0、PK 比较。AN-on 和 AKN-on 在同轮对比 KN-on、A、B；
 只有 BF16 的 `A_over_probe > 1` 表示该候选快于拼接。每个 worker 均先验证精度和改输入回放。
+
+## A3 宽 N 直接点积：PWK256 / PWK512 / WKN256-on / WKN512-on
+
+固定 128×256 输出块，沿用 PK/KN 的 NK 布局和主循环。每步加载 X[128, BK] 和
+W[256, BK]，将 W 转置后直接做一次 `tl.dot`，不显式切分操作数或累加器。
+BK 同时决定两边面板的 K 宽度和源码 dot 的 K 宽度。因为还要测 I，K 须为 1024 的倍数。
+绑定时按各自 BK 重打包一次，图回放和计时都不包括权重打包。
+
+在 T=8192、G=1、K=4096、N=1024 下，三种宽 N 方案的逻辑输入读取均为 384 MiB。
+PAK/AKN 的源码 dot 数为 8192，BK=256 和 512 分别为 4096 和 2048。
+这些数字不是实测 MMAD 数或 HBM 流量。可在 `results.json` 的 `layout_abcd` 中核对
+`probe_tile`、`a_panel_k`、`b_panel_k` 和 `predicted_probe`。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-wide.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --structure-cases PK PWK256 PWK512 KN-on WKN256-on WKN512-on --tokens 8192 --seeds 0 1 \
+  --device "$DEVICE" --layer 0 --tp-size 8 --tp-rank 0 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 1200
+```
+
+`PWK*` 与 PK 比较 INT32 主体；`WKN*-on` 与 KN-on、A 比较完整 BF16 路径。
+如需同轮复测非对称方案，追加 PAK 和 AKN-on 到 `--structure-cases` 列表。
+上述名称也可直接用于 `--profile-targets`。

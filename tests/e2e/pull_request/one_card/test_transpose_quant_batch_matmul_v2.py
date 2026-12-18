@@ -83,6 +83,12 @@ def test_macro_asymmetric_exact_replay(variant, shape):
     _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant.startswith("P"))
 
 
+@pytest.mark.parametrize("variant", ["PWK256", "PWK512", "WKN256", "WKN512"])
+@pytest.mark.parametrize("shape", [(128, 1, 4096, 512), (129, 2, 1024, 259)])
+def test_macro_wide_direct_exact_replay(variant, shape):
+    _check_macro_panel_replay(*shape, lambda plan: plan.bind_structure_probe(variant), raw=variant.startswith("P"))
+
+
 @pytest.mark.parametrize("t", [512, 641])
 def test_macro_grouped_replay_across_windows(t):
     _check_macro_panel_replay(t, 1, 4096, 133, lambda plan: plan.bind_structure_probe("KNGS"))

@@ -137,6 +137,16 @@ def test_macro_operand_byte_prediction():
     assert wide["logical_dots"] == 32768 and wide["acc_bytes_per_tile"] == 64 * 1024
 
 
+@pytest.mark.parametrize("bk,dots", [(256, 4096), (512, 2048)])
+def test_wide_direct_cases_and_source_cost(bk, dots):
+    assert f"PWK{bk}" in runner.RAW_CASES
+    assert f"WKN{bk}-on" in runner.STRUCTURE_CASES and f"WKN{bk}-on" not in runner.RAW_CASES
+    cost = runner.tile_cost(8192, 1, 4096, 1024, 128, 256, bk)
+    assert cost["tiles"] == 256 and cost["logical_dots"] == dots
+    assert cost["x_bytes"] == 128 * 2**20 and cost["w_bytes"] == 256 * 2**20
+    assert cost["acc_bytes_per_tile"] == 128 * 1024
+
+
 def test_tile_major_is_opt_in_and_compares_against_same_macro():
     base = ["--quant-model", ".", "--output", "unused", "--layout-abcd", "--timing-mode", "graph"]
     macro = ["--macro-tile", "128", "128"]
@@ -316,7 +326,7 @@ def test_exact_profile_targets_isolate_workers_and_allow_retries(tmp_path, capsy
     assert not (tmp_path / "unused").exists()
 
 
-@pytest.mark.parametrize("target", ["B", "I", "KN-on", "PK", "P0", "KNGS-on", "PA", "PAK", "AN-on", "AKN-on"])
+@pytest.mark.parametrize("target", [*runner.PROFILE_CONTROLS, *runner.STRUCTURE_CASES])
 def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, target):
     args = runner.parse_args([
         "--worker", "--quant-model", ".", "--output", str(tmp_path), "--tokens", "8192", "--seeds", "0",

@@ -24,10 +24,20 @@ L0_PAIR_CONTROL_TILE = (128, 128, 128)
 L0_PAIR_PANEL_K = 512
 L0_QUAD_PANEL_K = 1024
 # Opt-in probes only: one 128 KiB INT32 accumulator, no second live output tile.
-ASYM_TILE = (128, 256, 128)
+WIDE_MN = (128, 256)
+ASYM_TILE = (*WIDE_MN, 128)
 ASYM_A_K = 1024
 ASYM_B_K = 256
 ASYM_PROBES = ("PA", "PAK", "AN", "AKN")
+
+
+def wide_dot_tile(variant):
+    """Return the source dot shape for the opt-in, symmetric wide-N probes."""
+    if variant in ("PWK256", "WKN256"):
+        return (*WIDE_MN, 256)
+    if variant in ("PWK512", "WKN512"):
+        return (*WIDE_MN, 512)
+    return None
 
 
 @triton.jit
@@ -441,7 +451,7 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe(
     PANEL_NK: tl.constexpr, RAW_INT: tl.constexpr, DIRECT: tl.constexpr,
     GROUP_M: tl.constexpr = 1, EARLY_SCALES: tl.constexpr = False,
 ):
-    # Keep I/J unchanged, including their JIT signature. Probes use I's dot size.
+    # One source dot per pair of panels. The backend chooses physical MMADs.
     pid = tl.program_id(0)
     group = tl.program_id(1).to(tl.int64)
     nt: tl.constexpr = (N + BN - 1) // BN
@@ -679,9 +689,10 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         return self._bind_l0_panel(L0_QUAD_PANEL_K, w_lookahead=True)
 
     def bind_structure_probe(self, variant):
-        """P: raw INT32. A: asymmetric panels. K: NK layout. N: direct store. G/S: grouping/early scales."""
+        """P: INT32. A: asymmetric. W: wide direct dot. K: NK. N: direct store. G/S: grouping/early scales."""
         asymmetric = variant in ASYM_PROBES
-        if not asymmetric and variant not in ("P1", "PK", "K", "N", "KN", "KNG", "KNS", "KNGS"):
+        wide = wide_dot_tile(variant)
+        if not asymmetric and not wide and variant not in ("P1", "PK", "K", "N", "KN", "KNG", "KNS", "KNGS"):
             raise ValueError("Unknown macro structure probe")
         self.bind_l0_quad()  # Same layout, block-size and divisibility guards as I.
         x, packed, sx, sw, output, t, g, k, n, *strides = self._arguments
@@ -689,11 +700,13 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         bm, bn, _ = self._block_shape
         if not k or not t:
             raise ValueError("Structure probes require nonempty T and K")
-        if asymmetric:
-            bm, bn, dot_k = ASYM_TILE
+        grid = self._grid
+        if asymmetric or wide:
+            bm, bn, dot_k = wide or ASYM_TILE
             if n > (1 << 31) - bn:
-                raise ValueError("Asymmetric column tile exceeds the signed 32-bit offset range")
-            bk = ASYM_B_K
+                raise ValueError("Wide column tile exceeds the signed 32-bit offset range")
+            bk = ASYM_B_K if asymmetric else dot_k
+            grid = (triton.cdiv(t, bm) * triton.cdiv(n, bn), g)
             packed = _widen_macro_panels(packed)
         panel_nk = "K" in variant
         if panel_nk:
@@ -711,7 +724,6 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
         if asymmetric:
-            grid = (triton.cdiv(t, bm) * triton.cdiv(n, bn), g)
 
             def run_asymmetric():
                 _transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric[grid](
@@ -727,7 +739,7 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         early_scales = "S" in variant
 
         def run():
-            _transpose_quant_batch_matmul_v2_kernel_macro_probe[self._grid](
+            _transpose_quant_batch_matmul_v2_kernel_macro_probe[grid](
                 *arguments, BM=bm, BN=bn, BK=bk, PANEL_NK=panel_nk, RAW_INT=raw, DIRECT=direct,
                 GROUP_M=group_m, EARLY_SCALES=early_scales, num_stages=self._num_stages,
             )
