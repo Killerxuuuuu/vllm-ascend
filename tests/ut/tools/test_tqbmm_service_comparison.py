@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only orchestrator tests, no NPU/vLLM imports; use --noconftest."""
 
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,7 +60,7 @@ def prepare_session(study, plan, variant="composition", name="a1"):
         "pid": 123,
         "process_starttime": "12345",
         "plan_sha256": plan["plan_sha256"],
-        "wo_a_switch": "1" if variant == "triton" else "0",
+        "wo_a_switch": comparison.child_env(variant)[comparison.VARIANT_ENV],
     }
     comparison.write_json(folder / "server.json", manifest)
     (folder / "server.log").write_text("Capturing CUDA graphs (decode, FULL): 100%\n", encoding="utf-8")
@@ -189,6 +190,80 @@ def test_complete_run_warmups_rotation_and_manifest(tmp_path, monkeypatch):
         comparison.run_bench(args, plan)
 
 
+@pytest.mark.parametrize(("tokens", "text"), [(8192, "4"), (8192, " "), (8191, "4")])
+def test_r_smoke_checks_token_count_and_content(monkeypatch, tokens, text):
+    opener = Mock()
+    monkeypatch.setattr(comparison.urllib.request, "build_opener", lambda *args: opener)
+    replies = [
+        {"tokens": [1, 2, 3]},
+        {"tokens": [4, 5]},
+        {"choices": [{"text": text}], "usage": {"prompt_tokens": tokens}},
+    ]
+    streams = [io.BytesIO(json.dumps(reply).encode()) for reply in replies]
+    for stream in streams:
+        stream.status = 200
+    opener.open.side_effect = streams
+    plan = {"base_url": "http://127.0.0.1:8000", "model_name": "dsv4-int8"}
+    if tokens == 8192 and text.strip():
+        assert comparison.prefill_smoke(plan)["text"] == text
+    else:
+        with pytest.raises(ValueError, match="nonempty completion"):
+            comparison.prefill_smoke(plan)
+    request = opener.open.call_args.args[0]
+    assert request.full_url.endswith("/v1/completions")
+    prompt = json.loads(request.data)["prompt"]
+    assert len(prompt) == 8192 and prompt[-2:] == [4, 5]
+
+
+@pytest.mark.parametrize("hit", ["startup", "smoke", "measured"])
+def test_wkn512r_must_run_after_startup_and_during_timing(tmp_path, monkeypatch, hit):
+    study, plan = make_study(tmp_path, monkeypatch, ["--candidate", "wkn512r", "--input-len", "8192"])
+    assert plan["kernel_config"]["shape"] == [8192, 1, 4096, 1024]
+    folder = prepare_session(study, plan, "wkn512r", "r1")
+    fake_runner(monkeypatch, plan)
+    env = comparison.child_env("wkn512r")
+    assert env[comparison.VARIANT_ENV] == "2"
+    monkeypatch.setattr(comparison, "process_environment", lambda pid: env)
+
+    def marker():
+        with (folder / "server.log").open("a") as log:
+            print(comparison.R_MARKER, file=log)
+
+    marker()
+
+    def smoke(plan):
+        if hit != "startup":
+            marker()
+        return {"text": "4"}
+
+    monkeypatch.setattr(comparison, "prefill_smoke", smoke)
+    runner = comparison.subprocess.run
+
+    def run(*args, **kwargs):
+        if hit == "measured":
+            marker()
+        return runner(*args, **kwargs)
+
+    monkeypatch.setattr(comparison.subprocess, "run", run)
+    args = SimpleNamespace(study=study, session="r1", timeout=5)
+    if hit == "measured":
+        comparison.run_bench(args, plan)
+        assert all(row["r_hits"] == 1 for row in comparison.read_json(folder / "validated.json")["records"])
+    else:
+        with pytest.raises(ValueError, match="WKN512R"):
+            comparison.run_bench(args, plan)
+        assert not (folder / "validated.json").exists()
+
+
+def test_r_study_rejects_v1_and_wrong_token_budget(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit):
+        make_study(tmp_path, monkeypatch, ["--candidate", "wkn512r"])
+    study, plan = make_study(tmp_path, monkeypatch, ["--candidate", "wkn512r", "--input-len", "8192"])
+    monkeypatch.setattr(comparison.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="frozen candidate"):
+        comparison.serve(SimpleNamespace(study=study, session="old", variant="triton"), plan)
+
+
 def test_bad_run_keeps_raw_data_but_has_no_validated_report(tmp_path, monkeypatch):
     study, plan = make_study(tmp_path, monkeypatch)
     folder = prepare_session(study, plan)
@@ -228,9 +303,10 @@ def test_serving_does_not_kill_existing_service(tmp_path, monkeypatch):
     spawn.assert_not_called()
 
 
-def test_compare_separate_baseline_sessions_and_deltas(tmp_path, monkeypatch):
-    study, plan = make_study(tmp_path, monkeypatch)
-    for name, variant, speed in [("a1", "composition", 10), ("b1", "triton", 12), ("a2", "composition", 11)]:
+@pytest.mark.parametrize("candidate", ["triton", "wkn512r"])
+def test_compare_separate_baseline_sessions_and_deltas(tmp_path, monkeypatch, candidate):
+    study, plan = make_study(tmp_path, monkeypatch, ["--candidate", candidate, "--input-len", "8192"])
+    for name, variant, speed in [("a1", "composition", 10), ("b1", candidate, 12), ("a2", "composition", 11)]:
         folder = prepare_session(study, plan, variant, name)
         records = []
         for concurrency in plan["workload"]["concurrencies"]:

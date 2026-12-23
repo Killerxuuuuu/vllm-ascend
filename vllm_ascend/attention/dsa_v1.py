@@ -6,7 +6,8 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -44,6 +45,7 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
 from vllm_ascend.quantization.methods.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
     AscendDeviceType,
     get_ascend_device_type,
     get_potential_max_tokens,
@@ -65,6 +67,11 @@ else:
     triton_q_rms = None  # type: ignore
     dynamic_quant_grouped_wo_a = None
     PreparedDynamicWoA = None  # type: ignore
+
+if HAS_TRITON and envs.VLLM_ASCEND_DSV4_WO_A_TRITON == envs.WO_A_TRITON_WKN512R:
+    from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import PreparedWKN512R
+else:
+    PreparedWKN512R = None  # type: ignore
 
 
 # The SAS and QLI metadata operators use a fixed 1024-element int32 layout.
@@ -121,7 +128,7 @@ def _a3_int8_grouped_wo_a(
             f"weight_shape={tuple(weight.shape)}, scale_shape={tuple(weight_scale.shape)}"
         )
 
-    if envs.VLLM_ASCEND_DSV4_WO_A_TRITON:
+    if envs.VLLM_ASCEND_DSV4_WO_A_TRITON == envs.WO_A_TRITON_V1:
         if dynamic_quant_grouped_wo_a is None:
             raise RuntimeError("Triton wo_a was requested but Triton-Ascend is unavailable")
         return dynamic_quant_grouped_wo_a(
@@ -161,27 +168,54 @@ def _a3_int8_grouped_wo_a_for_layer(owner, activations, num_groups):
     Keep that path checked and uncached; a pointer-keyed FP32 scale snapshot
     would otherwise become stale. The direct O-LoRA TP Linear path is unchanged.
     """
-    if not envs.VLLM_ASCEND_DSV4_WO_A_TRITON or getattr(owner, "enable_dsa_cp_with_o_proj_tp", False):
+    mode = envs.VLLM_ASCEND_DSV4_WO_A_TRITON
+    use_r = mode == envs.WO_A_TRITON_WKN512R
+    if use_r and PreparedWKN512R is None:
+        raise RuntimeError("WKN512R was requested but Triton-Ascend is unavailable")
+    if (
+        not mode
+        or getattr(owner, "enable_dsa_cp_with_o_proj_tp", False)
+        or (
+            use_r
+            and (
+                activations.shape != PreparedWKN512R.INPUT_SHAPE
+                or activations.dtype != torch.bfloat16
+                or num_groups != 1
+                or owner.o_lora_rank != PreparedWKN512R.COLUMNS
+            )
+        )
+    ):
         return _a3_int8_grouped_wo_a(
             activations, owner._get_batched_wo_a_weight(num_groups), owner._get_batched_wo_a_scale(num_groups)
         )
     if PreparedDynamicWoA is None:
         raise RuntimeError("Triton wo_a was requested but Triton-Ascend is unavailable")
-    key = (_wo_a_tensor_signature(owner.wo_a.weight), _wo_a_tensor_signature(owner.wo_a.weight_scale), num_groups)
+    key = (mode, _wo_a_tensor_signature(owner.wo_a.weight), _wo_a_tensor_signature(owner.wo_a.weight_scale), num_groups)
     cached = getattr(owner, "_a3_wo_a_prepared", None)
     if cached is None or cached[0] != key:
-        prepared = PreparedDynamicWoA(
-            owner._get_batched_wo_a_weight(num_groups),
-            owner._get_batched_wo_a_scale(num_groups),
-            block_shape=A3_WO_A_TRITON_BLOCK_SHAPE,
-            num_stages=A3_WO_A_TRITON_NUM_STAGES,
-            transpose_weight_tile=False,
-        )
+        weight = owner._get_batched_wo_a_weight(num_groups)
+        scale = owner._get_batched_wo_a_scale(num_groups)
+        if use_r:
+            if torch_npu.get_npu_format(weight) not in (0, ACL_FORMAT_FRACTAL_ND):
+                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+            prepared = PreparedWKN512R(weight, scale)
+        else:
+            prepared = PreparedDynamicWoA(
+                weight,
+                scale,
+                block_shape=A3_WO_A_TRITON_BLOCK_SHAPE,
+                num_stages=A3_WO_A_TRITON_NUM_STAGES,
+                transpose_weight_tile=False,
+            )
         cached = (key, prepared)
         owner._a3_wo_a_prepared = cached
     # Plans contain read-only weights/configuration only. Each launch owns its
     # dynamic quant outputs and result; no cross-request writable buffer cache.
-    return cached[1](activations)
+    result = cached[1](activations)
+    # One marker per qualifying prefill per DP replica, never per layer or decode token.
+    if use_r and owner.wo_a.prefix.endswith("layers.0.self_attn.wo_a") and get_tensor_model_parallel_rank() == 0:
+        logger.info("TQBMM WKN512R launched T=8192 layer=0")
+    return result
 
 
 class AscendDSABackend(AttentionBackend):

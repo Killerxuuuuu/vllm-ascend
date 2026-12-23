@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
     PreparedDynamicWoAV2,
     PreparedMacroTQBMMV2,
     PreparedTQBMMV2,
+    PreparedWKN512R,
     V2Config,
     _pack_macro_weight,
     _pack_nk_panels,
@@ -22,6 +23,17 @@ pytestmark = pytest.mark.skipif(
     not torch.npu.is_available() or get_ascend_device_type() != AscendDeviceType.A3,
     reason="Experimental V2 requires A3 and Triton-Ascend",
 )
+
+
+def test_wkn512r_service_dynamic_prefill():
+    torch.manual_seed(0)
+    weight = torch.randint(-127, 128, (1, 4096, 1024), dtype=torch.int8, device="npu")
+    scale = torch.rand((1, 1024), dtype=torch.float32, device="npu")
+    plan = PreparedWKN512R(weight, scale)
+    for _ in range(2):
+        x = torch.randn((8192, 1, 4096), device="npu", dtype=torch.bfloat16)
+        expected = dynamic_qbmm_reference(x, weight, scale)
+        torch.testing.assert_close(plan(x), expected, atol=0, rtol=0)
 
 
 def test_v2_native_layout_abcd_graph():

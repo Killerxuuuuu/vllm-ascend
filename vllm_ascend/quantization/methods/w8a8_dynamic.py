@@ -164,10 +164,11 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
             # cast quantized weight tensors in NZ format for higher inference speed
             triton_wo_a = (
                 "wo_a" in getattr(layer, "prefix", "")
-                and envs.VLLM_ASCEND_DSV4_WO_A_TRITON
+                and envs.VLLM_ASCEND_DSV4_WO_A_TRITON == envs.WO_A_TRITON_V1
                 and get_ascend_device_type() == AscendDeviceType.A3
             )
-            # Triton addresses ordinary ND storage; keep only wo_a in ND.
+            # Only V1 reads the original weight directly. WKN512R packs its
+            # own ND snapshot and keeps the native layout for decode.
             # Other linears (including wo_b) retain their existing NZ policy.
             if self.act_quant_type == torch.int8 and not triton_wo_a:
                 layer.weight.data = maybe_trans_nz(layer.weight.data)

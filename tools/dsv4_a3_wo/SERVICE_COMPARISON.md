@@ -4,6 +4,51 @@
 
 这不是单 kernel 计时，也不是精度评估，而是比较 Wo_a 两种实现对完整 vLLM 服务的影响。为控制启动配置，请使用脚本的 `serve` 启动两个版本，再在另一个终端运行 `run`；脚本不接受无法核实配置的、已手工启动的服务。
 
+## 0731 长预填充：A 对 WKN512R（可选）
+
+使用 `init --candidate wkn512r` 单独建计划。原来的 `triton` 是 V1，不是 R。
+`VLLM_ASCEND_DSV4_WO_A_TRITON` 由启动器设置：0 为 A，1 为 V1，2 为 R 实验。
+只在 A3 W8A8 动态量化、BF16 输入和本地 `[T,G,K,N]=[8192,1,4096,1024]` 下使用 R。
+可变 CP 权重池、其他形状（包括常规 decode）仍走 A。R 按层首次使用时打包权重，
+额外常驻约 4 MiB/层/TP rank。仅用于静态权重，原地更新权重或 scale 后须重启服务。
+
+在同一容器的两个终端设置相同环境；只使用已经分配给本次测试的 16 张卡：
+
+```bash
+cd /home/xusiyuan/vllm-ascend
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export STUDY=/home/xusiyuan/tqbmm-service-r-01
+bench() { /usr/local/python3.12.13/bin/python -u compare_tqbmm_service.py "$@"; }
+```
+
+终端 1 先跑 A。已存在的实验目录不能复用，两边一起改成新名称。
+
+```bash
+bench init --study "$STUDY" --candidate wkn512r \
+  --model /home/xusiyuan/outputs/dsv4-0731-w8a8-int8-with-wo-20261215-033030 \
+  --tp 8 --dp 2 --max-model-len 16384 --max-batched-tokens 8192 \
+  --input-len 8192 --output-len 16 --concurrencies 1 2 \
+  --warmup-prompts 2 --num-prompts 8 --waves 2 --repeats 3
+bench serve --study "$STUDY" --session a1 --variant composition
+```
+
+终端 2 确认服务就绪后运行 `bench run --study "$STUDY" --session a1`。
+结束后回终端 1 按 Ctrl+C，等卡释放再执行
+`bench serve --study "$STUDY" --session r1 --variant wkn512r`。
+等服务就绪后，终端 2 执行：
+
+```bash
+bench run --study "$STUDY" --session r1
+bench compare --study "$STUDY" --sessions a1 r1
+```
+
+先看两个 `sessions/*/bench/smoke.json` 的输入哈希、输出文本和用量。R 启动后必须在
+8192-token 冒烟请求和每轮正式压测中看到新的第 0 层 TP rank 0 启动日志；
+`validated.json` 的 `r_hits` 是启动标记数，不是请求数或设备侧计时。
+主要比较 TTFT，TPOT 用于检查解码回退。FULL_DECODE_ONLY 不代表 prefill 走了图。
+以下默认示例仍用于旧版 V1。
+
 ## 实验固定项
 
 | 项目 | 默认设置 |

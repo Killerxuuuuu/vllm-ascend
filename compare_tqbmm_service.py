@@ -67,11 +67,16 @@ CRITICAL_FILES = (
     "vllm_ascend/attention/dsa_v1.py",
     "vllm_ascend/attention/context_parallel/dsa_cp.py",
     "vllm_ascend/ops/triton/transpose_quant_batch_matmul.py",
+    "vllm_ascend/ops/triton/transpose_quant_batch_matmul_v2.py",
+    "vllm_ascend/quantization/methods/w8a8_dynamic.py",
     "vllm_ascend/envs.py",
 )
 METRICS = ("output_throughput", "mean_ttft_ms", "mean_tpot_ms", "mean_itl_ms", "duration")
 DEFAULT_TIMEOUT = 7200
 VARIANTS = ("composition", "triton")
+R_VARIANT = "wkn512r"
+R_TOKENS = 8192
+R_MARKER = "TQBMM WKN512R launched T=8192 layer=0"
 
 
 def digest(value):
@@ -105,9 +110,10 @@ def package_path(name):
 
 def tree_fingerprint(repo):
     # Includes tracked working-tree edits; does not read credentials or untracked outputs.
-    head = capture(["git", "rev-parse", "HEAD"], repo)
+    git = ["git", "-c", f"safe.directory={repo.resolve()}"]
+    head = capture([*git, "rev-parse", "HEAD"], repo)
     diff = subprocess.run(
-        ["git", "diff", "--binary", "HEAD", "--", ".", ":(exclude)*.md"],
+        [*git, "diff", "--binary", "HEAD", "--", ".", ":(exclude)*.md"],
         cwd=repo,
         capture_output=True,
         timeout=30,
@@ -138,7 +144,8 @@ def runtime_identity(model):
         },
         "vllm_source": str(vllm_path),
         "ascend_source": str(ascend_path),
-        "vllm_git": tree_fingerprint(vllm_path.parent),
+        "vllm_git": tree_fingerprint(vllm_path.parent) if (vllm_path.parent / ".git").exists() else None,
+        "vllm_init_sha256": hashlib.sha256((vllm_path / "__init__.py").read_bytes()).hexdigest(),
         "ascend_git": tree_fingerprint(REPO),
         "critical_files": {name: hashlib.sha256((REPO / name).read_bytes()).hexdigest() for name in CRITICAL_FILES},
         "model_metadata_sha256": digest(metadata),
@@ -173,7 +180,7 @@ def child_env(variant):
     environment = dict(os.environ)
     for name in PROFILE_ENV:
         environment.pop(name, None)
-    environment[VARIANT_ENV] = "1" if variant == "triton" else "0"
+    environment[VARIANT_ENV] = {"composition": "0", "triton": "1", R_VARIANT: "2"}[variant]
     environment["VLLM_LOGGING_LEVEL"] = "INFO"
     # Keep CANN paths, but make this checkout take precedence for all workers.
     old_paths = environment.get("PYTHONPATH", "").split(os.pathsep)
@@ -237,7 +244,19 @@ def make_plan(args):
         "base_url": f"http://127.0.0.1:{args.port}",
         "port": args.port,
         "model_name": "dsv4-int8",
-        "kernel_config": kernel_config(),
+        "candidate": args.candidate,
+        "kernel_config": (
+            {
+                "kernel": "WKN512R",
+                "block_shape": [128, 256, 512],
+                "num_stages": 2,
+                "programs": 24,
+                "shape": [R_TOKENS, 1, 4096, 1024],
+                "fallback": "composition",
+            }
+            if args.candidate == R_VARIANT
+            else kernel_config()
+        ),
         "identity": runtime_identity(model),
         "environment_hashes": selected_env(child_env("composition")),
         "workload": {
@@ -318,6 +337,8 @@ def ensure_free_port(port):
 def serve(args, plan):
     if sys.platform != "linux":
         raise ValueError("serve/run require the Linux NPU container")
+    if args.variant not in ("composition", plan.get("candidate", "triton")):
+        raise ValueError("Variant does not match the frozen candidate")
     environment = child_env(args.variant)
     check_identity(plan, environment)
     ensure_free_port(plan["port"])
@@ -447,6 +468,39 @@ def npu_snapshot(path):
     path.write_text(text + "\n", encoding="utf-8")
 
 
+def prefill_smoke(plan):
+    """Exercise the same exact-length prefill before timing either service."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def post(endpoint, **kwargs):
+        data = json.dumps(dict(model=plan["model_name"], **kwargs)).encode()
+        request = urllib.request.Request(plan["base_url"] + endpoint, data, {"Content-Type": "application/json"})
+        with opener.open(request, timeout=600) as response:
+            if response.status != 200:
+                raise ValueError(f"{endpoint} returned HTTP {response.status}")
+            return json.load(response)
+
+    filler = post("/tokenize", prompt="A short note about the weather. ", add_special_tokens=False)["tokens"]
+    question = post(
+        "/tokenize", prompt="\nQuestion: What is 2 + 2? Answer with one digit.\nAnswer:", add_special_tokens=False
+    )["tokens"]
+    remaining = R_TOKENS - len(question)
+    if not filler or not question or remaining <= 0:
+        raise ValueError("Unexpected tokenizer response for prefill smoke")
+    prompt = (filler * (remaining // len(filler) + 1))[:remaining] + question
+    reply = post("/v1/completions", prompt=prompt, max_tokens=16, temperature=0, add_special_tokens=False)
+    text = reply["choices"][0]["text"].strip() if reply.get("choices") else ""
+    if not text or reply["usage"]["prompt_tokens"] != R_TOKENS:
+        raise ValueError(f"Expected {R_TOKENS} prompt tokens and nonempty completion: {reply.get('usage')}")
+    return {"prompt_sha256": digest(prompt), "text": text, "usage": reply["usage"]}
+
+
+def count_r_hits(log_path, offset):
+    with log_path.open("rb") as log:
+        log.seek(offset)
+        return log.read().count(R_MARKER.encode())
+
+
 def run_bench(args, plan):
     folder = args.study / "sessions" / args.session
     manifest = read_json(folder / "server.json")
@@ -460,6 +514,7 @@ def run_bench(args, plan):
     if (
         selected_env(process_env) != plan["environment_hashes"]
         or process_env.get(VARIANT_ENV) != manifest["wo_a_switch"]
+        or manifest["wo_a_switch"] != environment[VARIANT_ENV]
     ):
         raise ValueError("Running server environment does not match the frozen launcher")
     results = folder / "bench"
@@ -474,6 +529,16 @@ def run_bench(args, plan):
     records = []
     try:
         work = plan["workload"]
+        log_path = folder / "server.log"
+        check_r = manifest["variant"] == R_VARIANT
+        if plan.get("candidate") == R_VARIANT:
+            offset = log_path.stat().st_size
+            smoke = prefill_smoke(plan)
+            smoke["r_hits"] = count_r_hits(log_path, offset)
+            write_json(results / "smoke.json", smoke)
+            print("Prefill smoke:", smoke, flush=True)
+            if check_r and not smoke["r_hits"]:
+                raise ValueError("No WKN512R launch during 8192-token smoke; check wo_a route, padding and TP")
         for repeat in range(work["repeats"]):
             # Rotate C order across rounds, identically in both variants.
             levels = work["concurrencies"]
@@ -490,6 +555,7 @@ def run_bench(args, plan):
                         flush=True,
                     )
                     with (results / f"{tag}.log").open("x", encoding="utf-8") as log:
+                        offset = log_path.stat().st_size
                         subprocess.run(
                             command,
                             cwd=REPO,
@@ -502,6 +568,11 @@ def run_bench(args, plan):
                     metrics = validate_result(read_json(output), work, count)
                     require_ready(plan, manifest)
                     if not warmup:
+                        if check_r:
+                            metrics["r_hits"] = count_r_hits(log_path, offset)
+                            if not metrics["r_hits"]:
+                                raise ValueError(f"{tag}: no WKN512R launches during benchmark")
+                            print(f"  WKN512R layer-0 launches: {metrics['r_hits']}", flush=True)
                         records.append({"concurrency": concurrency, "repeat": repeat + 1, **metrics})
                         print(
                             f"  out={metrics['output_throughput']:.2f} tok/s "
@@ -530,7 +601,7 @@ def compare(args, plan):
     reports = [read_json(args.study / "sessions" / session / "validated.json") for session in args.sessions]
     if any(report["status"] != "completed" or report["plan_sha256"] != plan["plan_sha256"] for report in reports):
         raise ValueError("Only completed sessions from this exact plan may be compared")
-    if {report["variant"] for report in reports} != set(VARIANTS):
+    if {report["variant"] for report in reports} != {"composition", plan.get("candidate", "triton")}:
         raise ValueError("Need at least one composition and one Triton session")
     rows = []
     for concurrency in plan["workload"]["concurrencies"]:
@@ -552,7 +623,7 @@ def compare(args, plan):
             }
         comparisons = []
         for candidate_name, candidate in summaries.items():
-            if candidate["variant"] != "triton":
+            if candidate["variant"] != plan.get("candidate", "triton"):
                 continue
             for baseline_name, baseline in summaries.items():
                 if baseline["variant"] != "composition":
@@ -600,6 +671,7 @@ def parse_args(argv=None):
     init = sub.add_parser("init", help="Freeze common settings once, using the base vLLM Python")
     init.add_argument("--study", type=Path, required=True)
     init.add_argument("--model", type=Path, required=True)
+    init.add_argument("--candidate", choices=("triton", R_VARIANT), default="triton")
     init.add_argument("--tp", type=int, default=8)
     init.add_argument("--dp", type=int, default=2)
     init.add_argument("--port", type=int, default=8000)
@@ -624,7 +696,7 @@ def parse_args(argv=None):
         else:
             item.add_argument("--session", required=True)
         if action == "serve":
-            item.add_argument("--variant", choices=VARIANTS, required=True)
+            item.add_argument("--variant", choices=(*VARIANTS, R_VARIANT), required=True)
         if action == "run":
             item.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Per benchmark subprocess seconds")
     args = parser.parse_args(argv)
@@ -633,6 +705,13 @@ def parse_args(argv=None):
     if len(sessions) != len(set(sessions)) or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name) for name in sessions):
         parser.error("Sessions must be unique safe names (letters/numbers/_/-, <=40 chars)")
     if args.action == "init":
+        if args.candidate == R_VARIANT and (
+            args.tp != 8
+            or args.input_len != R_TOKENS
+            or args.max_batched_tokens != R_TOKENS
+            or args.max_model_len < R_TOKENS + 16
+        ):
+            parser.error("wkn512r needs TP8, input-len=max-batched-tokens=8192 and max-model-len >= 8208")
         if (
             min(
                 args.tp,

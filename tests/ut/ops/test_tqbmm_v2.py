@@ -857,6 +857,42 @@ def test_fixed_and_dynamic_v2_contracts(host):
     assert len(backend.quantizations) == 2
 
 
+def test_r_dynamic_service_launch_matches_persistent_probe(host, monkeypatch):
+    module, backend = v2_host(host)
+    monkeypatch.setattr(
+        module, "_transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent", backend, raising=False
+    )
+    weight = backend.tensor((1, 4096, 1024), "i8")
+    scale = backend.tensor((1, 1024), "f32")
+    packed = backend.tensor((32, 256, 512), "i8")
+    monkeypatch.setattr(module, "_pack_macro_weight", lambda w, bn: (w.shape, bn))
+    calls = []
+    monkeypatch.setattr(module, "_pack_nk_panels", lambda source, bk: calls.append((source, bk)) or packed)
+    plan = module.PreparedWKN512R(weight, scale)
+    outputs = [plan(backend.tensor((8192, 1, 4096), "bf16")) for _ in range(2)]
+    assert calls == [(((1, 4096, 1024), 256), 512)]
+    assert outputs[0] is not outputs[1]
+    assert len(backend.launches) == 2
+    for i, (grid, args, opts) in enumerate(backend.launches):
+        assert grid == (24, 1)
+        assert args[0] is backend.quantizations[i][1] and args[2] is backend.quantizations[i][2]
+        assert args[1] is packed and args[4] is outputs[i]
+        assert args[5:] == (8192, 1, 4096, 1024, 4096, 4096, 1, 1, 1, 1024, 1)
+        assert opts == dict(
+            BM=128,
+            BN=256,
+            BK=512,
+            RAW_INT=False,
+            num_stages=2,
+            PROGRAMS=24,
+            PAIR=False,
+            PREFETCH=False,
+            DEFER_STORE=False,
+        )
+    with pytest.raises(ValueError, match="BF16"):
+        plan(backend.tensor((8191, 1, 4096), "bf16"))
+
+
 def test_v2_zero_tokens_and_invalid_activation(host):
     module, backend = v2_host(host)
     x, w, sx, sw = host_stubs.inputs(backend, tokens=0)

@@ -25,9 +25,13 @@ def route():
     prepared = Mock(return_value=sentinel.prepared_output)
     prepare = Mock(return_value=prepared)
     namespace = {
-        "torch": SimpleNamespace(Tensor=object, int8="int8", stack=stack),
+        "torch": SimpleNamespace(Tensor=object, int8="int8", bfloat16="bfloat16", stack=stack),
         "torch_npu": SimpleNamespace(npu_dynamic_quant=dynamic_quant, npu_quant_matmul=qbmm),
-        "envs": SimpleNamespace(VLLM_ASCEND_DSV4_WO_A_TRITON=True),
+        "envs": SimpleNamespace(VLLM_ASCEND_DSV4_WO_A_TRITON=True, WO_A_TRITON_V1=1, WO_A_TRITON_WKN512R=2),
+        "ACL_FORMAT_FRACTAL_ND": 2,
+        "logger": Mock(),
+        "get_tensor_model_parallel_rank": lambda: 0,
+        "PreparedWKN512R": Mock(INPUT_SHAPE=(8192, 1, 4096), COLUMNS=1024),
         "dynamic_quant_grouped_wo_a": fused,
         "PreparedDynamicWoA": prepare,
     }
@@ -138,6 +142,46 @@ def test_network_prepares_once_and_forwards_each_current_activation(route):
     owner._get_batched_wo_a_weight.assert_called_once_with(1)
     route.fused.assert_not_called()
     route.dynamic_quant.assert_not_called()
+
+
+def test_r_prefill_packs_once_reuses_live_inputs_and_keeps_decode_native(route):
+    ns = route.namespace
+    ns["envs"].VLLM_ASCEND_DSV4_WO_A_TRITON = 2
+    ns["torch_npu"].get_npu_format = Mock(return_value=29)
+    ns["torch_npu"].npu_format_cast = Mock(return_value=sentinel.nd_weight)
+    owner, decode = make_owner()
+    owner.wo_a.prefix = "model.layers.0.self_attn.wo_a"
+    owner.o_lora_rank = 1024
+    plan = ns["PreparedWKN512R"]
+    for _ in range(2):
+        activation = inputs(tokens=8192)[0]
+        assert route.run_layer(owner, activation, 1) is plan.return_value.return_value
+        plan.return_value.assert_called_with(activation)
+        assert route.run_layer(owner, decode, 1) is sentinel.stacked_output
+    plan.assert_called_once_with(sentinel.nd_weight, owner.wo_a.weight_scale)
+    ns["torch_npu"].npu_format_cast.assert_called_once_with(owner.wo_a.weight, 2)
+    assert ns["logger"].info.call_count == 2
+    route.prepare.assert_not_called()
+    route.fused.assert_not_called()
+    owner.wo_a.weight_scale = inputs()[2]
+    route.run_layer(owner, activation, 1)
+    assert plan.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["cp", "fp16", "tail", "rank", "groups"])
+def test_r_never_routes_unsupported_shapes_to_v1(route, case):
+    route.namespace["envs"].VLLM_ASCEND_DSV4_WO_A_TRITON = 2
+    groups = 2 if case == "groups" else 1
+    owner, _ = make_owner(groups)
+    owner.enable_dsa_cp_with_o_proj_tp = case == "cp"
+    owner.o_lora_rank = 512 if case == "rank" else 1024
+    activation = inputs(tokens=8191 if case == "tail" else 8192, groups=groups)[0]
+    if case == "fp16":
+        activation.dtype = "float16"
+    assert route.run_layer(owner, activation, groups) is sentinel.stacked_output
+    route.namespace["PreparedWKN512R"].assert_not_called()
+    route.fused.assert_not_called()
+    route.prepare.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["weight", "scale", "pointer", "stride", "groups"])

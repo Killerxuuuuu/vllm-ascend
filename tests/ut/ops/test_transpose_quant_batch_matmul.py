@@ -91,6 +91,7 @@ def test_no_silent_cpu_fallback():
     "enabled,prefix,device_type,expected_nz_calls",
     [
         (True, "attn.wo_a", AscendDeviceType.A3, 0),
+        (2, "attn.wo_a", AscendDeviceType.A3, 1),
         (False, "attn.wo_a", AscendDeviceType.A3, 1),
         (True, "attn.wo_b", AscendDeviceType.A3, 1),
         (True, "attn.wo_a", AscendDeviceType.A5, 1),

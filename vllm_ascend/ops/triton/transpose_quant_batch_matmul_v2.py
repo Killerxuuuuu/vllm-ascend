@@ -3,7 +3,7 @@
 
 Fully tiled shapes use wide panels; boundary shapes load dot-width operands.
 Physical L1/L0 placement and overlap must be verified in IR/profiling.
-No production dispatch or V1 defaults are changed.
+WKN512R has a separate opt-in serving binding; V1 defaults are unchanged.
 """
 
 from dataclasses import dataclass
@@ -964,19 +964,7 @@ class PreparedDynamicWoAV2:
         output = torch.empty((tokens, groups, columns), dtype=activations.dtype, device=activations.device)
         if not tokens:
             return output
-        q, sx = torch_npu.npu_dynamic_quant(activations.contiguous().view(tokens * groups, inner), dst_type=torch.int8)
-        if (
-            q.dtype != torch.int8
-            or q.shape != (tokens * groups, inner)
-            or not q.is_contiguous()
-            or sx.dtype != torch.float32
-            or sx.numel() != tokens * groups
-            or not sx.is_contiguous()
-            or q.device != activations.device
-            or sx.device != activations.device
-            or any(torch_npu.get_npu_format(v) not in (0, 2) for v in (q, sx))
-        ):
-            raise ValueError("V2 requires contiguous ND INT8/FP32 dynamic quant outputs")
+        q, sx = self.quantize(activations)
         arguments = (
             q,
             self._static._weight,
@@ -996,6 +984,80 @@ class PreparedDynamicWoAV2:
             *self._static._scale_strides,
         )
         _launch_v2(arguments, self._config, self._cores)
+        return output
+
+    @staticmethod
+    def quantize(activations):
+        """Quantize live tokens, validating the new CANN buffers on each call."""
+        tokens, groups, inner = activations.shape
+        q, sx = torch_npu.npu_dynamic_quant(activations.contiguous().view(tokens * groups, inner), dst_type=torch.int8)
+        if (
+            q.dtype != torch.int8
+            or q.shape != (tokens * groups, inner)
+            or not q.is_contiguous()
+            or sx.dtype != torch.float32
+            or sx.numel() != tokens * groups
+            or not sx.is_contiguous()
+            or q.device != activations.device
+            or sx.device != activations.device
+            or any(torch_npu.get_npu_format(v) not in (0, 2) for v in (q, sx))
+        ):
+            raise ValueError("V2 requires contiguous ND INT8/FP32 dynamic quant outputs")
+        return q, sx
+
+
+class PreparedWKN512R:
+    """Single-shape A3 service experiment. Snapshot only immutable layer data."""
+
+    INPUT_SHAPE = (8192, 1, 4096)
+    COLUMNS = 1024
+    STAGES = 2
+
+    def __init__(self, weight, sw):
+        tokens, groups, inner = self.INPUT_SHAPE
+        if weight.shape != (groups, inner, self.COLUMNS):
+            raise ValueError("WKN512R requires a [1,4096,1024] weight")
+        bm, bn, bk = wide_dot_tile("WKN512R")
+        static = PreparedDynamicWoA(weight, sw, block_shape=(bm, bn, bk), num_stages=self.STAGES)
+        self._scale = static._scale
+        self._packed = _pack_nk_panels(_pack_macro_weight(static._weight, bn), bk)
+        if torch_npu.get_npu_format(self._packed) not in (0, 2):
+            raise ValueError("WKN512R requires ND weight panels")
+        tiles = triton.cdiv(tokens, bm) * triton.cdiv(self.COLUMNS, bn)
+        schedule = wide_schedule("WKN512R", tiles)
+        self._grid = (schedule["PROGRAMS"], groups)
+        self._options = dict(BM=bm, BN=bn, BK=bk, RAW_INT=False, num_stages=self.STAGES, **schedule)
+
+    def __call__(self, activations):
+        if (
+            activations.shape != self.INPUT_SHAPE
+            or activations.dtype != torch.bfloat16
+            or activations.device != self._packed.device
+        ):
+            raise ValueError("WKN512R requires BF16 [8192,1,4096] on the weight device")
+        tokens, groups, inner = self.INPUT_SHAPE
+        q, sx = PreparedDynamicWoAV2.quantize(activations)
+        output = torch.empty((tokens, groups, self.COLUMNS), dtype=activations.dtype, device=activations.device)
+        if torch_npu.get_npu_format(output) not in (0, 2):
+            raise ValueError("WKN512R requires ND output")
+        _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent[self._grid](
+            q,
+            self._packed,
+            sx,
+            self._scale,
+            output,
+            tokens,
+            groups,
+            inner,
+            self.COLUMNS,
+            groups * inner,
+            inner,
+            1,
+            groups,
+            1,
+            *self._scale.stride(),
+            **self._options,
+        )
         return output
 
 

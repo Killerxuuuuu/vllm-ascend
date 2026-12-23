@@ -22,6 +22,17 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+WO_A_TRITON_V1 = 1
+WO_A_TRITON_WKN512R = 2
+
+
+def _wo_a_triton_mode() -> int:
+    mode = int(os.getenv("VLLM_ASCEND_DSV4_WO_A_TRITON", "0"))
+    if mode not in (0, WO_A_TRITON_V1, WO_A_TRITON_WKN512R):
+        raise ValueError("VLLM_ASCEND_DSV4_WO_A_TRITON must be 0, 1 or 2")
+    return mode
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -97,11 +108,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK": lambda: bool(
         int(os.getenv("VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK", "1"))
     ),
-    # Experimental A3 DeepSeek V4 wo_a INT8 Triton TQBMM. Valid: 0/1;
-    # default 0 keeps the validated per-group QBMM path on all hardware.
+    # Experimental A3 DeepSeek V4 INT8 wo_a: 0 (default) composition,
+    # 1 V1, 2 WKN512R for BF16 [8192,1,4096] -> [8192,1,1024] else composition.
     # Non-sensitive; affects the hot output-projection path. Requires review
     # and A3 numerical/graph/performance validation before enabling by default.
-    "VLLM_ASCEND_DSV4_WO_A_TRITON": lambda: bool(int(os.getenv("VLLM_ASCEND_DSV4_WO_A_TRITON", "0"))),
+    "VLLM_ASCEND_DSV4_WO_A_TRITON": _wo_a_triton_mode,
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
