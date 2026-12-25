@@ -4,6 +4,33 @@
 
 这不是单 kernel 计时，也不是精度评估，而是比较 Wo_a 两种实现对完整 vLLM 服务的影响。为控制启动配置，请使用脚本的 `serve` 启动两个版本，再在另一个终端运行 `run`；脚本不接受无法核实配置的、已手工启动的服务。
 
+## 0731 专用镜像：保留原生 vLLM 0.25.1
+
+对 `DeepSeekV4-flash-0731-a3` 镜像，不要把依赖新版 MoE 工厂的整个实验仓库加入
+`PYTHONPATH`。从宿主机新开一个容器终端，仅首次构建副本时执行：
+
+```bash
+docker exec -it -w /workspace xusiyuan-dsv4-priv bash
+```
+
+```bash
+python /home/xusiyuan/vllm-ascend/tools/dsv4_a3_wo/stage_0731_service.py \
+  --output /home/xusiyuan/tqbmm-0731-ar-01 --verify
+```
+
+工具从 `/vllm-workspace/vllm-ascend` 复制原生插件及编译产物，仅在新目录接入 A/R。
+输出目录必须不存在。模式 0、2 均通过导入检查后，再使用下节的 `bench init`；导入检查不等于真权重推理。
+两个终端均使用下面的初始化命令，**替代**下节的环境设置。不要再切回实验仓库启动服务。
+
+```bash
+cd /home/xusiyuan/tqbmm-0731-ar-01
+export STUDY=/home/xusiyuan/tqbmm-service-0731-ar-01
+bench() { python -u compare_tqbmm_service.py "$@"; }
+```
+
+无 Git 的副本按 Python 文件和动态库内容校验。只支持 `--candidate wkn512r`。
+原生镜像和实验仓库都不变，重试时为副本和实验计划分别选择新目录。
+
 ## 0731 长预填充：A 对 WKN512R（可选）
 
 使用 `init --candidate wkn512r` 单独建计划。原来的 `triton` 是 V1，不是 R。

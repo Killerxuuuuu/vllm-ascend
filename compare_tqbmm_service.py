@@ -109,6 +109,16 @@ def package_path(name):
 
 
 def tree_fingerprint(repo):
+    # The dedicated 0731 image snapshot has no .git. Include the native
+    # extensions as well as the Python glue, but not bytecode or run logs.
+    if not (repo / ".git").exists() and (repo / "vllm_ascend/attention/tqbmm_0731.py").is_file():
+        files = [repo / "compare_tqbmm_service.py"]
+        files.extend(sorted(p for p in (repo / "vllm_ascend").rglob("*") if p.suffix in (".py", ".so")))
+        hashes = {}
+        for path in files:
+            with path.open("rb") as handle:
+                hashes[str(path.relative_to(repo))] = hashlib.file_digest(handle, "sha256").hexdigest()
+        return {"snapshot_sha256": digest(hashes)}
     # Includes tracked working-tree edits; does not read credentials or untracked outputs.
     git = ["git", "-c", f"safe.directory={repo.resolve()}"]
     head = capture([*git, "rev-parse", "HEAD"], repo)
@@ -194,6 +204,8 @@ def server_command(plan):
 
 
 def make_plan(args):
+    if (REPO / "vllm_ascend/attention/tqbmm_0731.py").is_file() and args.candidate != R_VARIANT:
+        raise ValueError("The 0731 service snapshot requires --candidate wkn512r")
     model = str(args.model.resolve(strict=True))
     compilation = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": args.capture_sizes}
     server_args = [
