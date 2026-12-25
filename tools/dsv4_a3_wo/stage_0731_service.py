@@ -13,6 +13,7 @@ from pathlib import Path
 EXPERIMENT = Path(__file__).resolve().parents[2]
 DSA = Path("attention/dsa_v1.py")
 CP = Path("attention/context_parallel/dsa_cp.py")
+LINEAR = Path("ops/linear.py")
 TRITON = Path("ops/triton")
 KERNEL = "transpose_quant_batch_matmul"
 DRIVER = "compare_tqbmm_service.py"
@@ -188,6 +189,33 @@ def patch_projection(source, *, cp):
     return "".join(lines)
 
 
+def patch_wo_a_loader(source):
+    """Only the main matrix may enter the native Wo_a grouping/reload path."""
+    guards = [
+        node.test
+        for cls in ast.parse(source).body
+        if isinstance(cls, ast.ClassDef) and cls.name == "AscendColumnParallelLinear"
+        for method in cls.body
+        if isinstance(method, ast.FunctionDef)
+        and method.name == "weight_loader"
+        and [arg.arg for arg in method.args.args] == ["self", "param", "loaded_weight"]
+        for node in method.body
+        if isinstance(node, ast.If) and node.orelse and "Unexpected wo_a weight shape" in ast.unparse(node)
+    ]
+    if len(guards) != 1:
+        raise ValueError("Unexpected 0731 Wo_a weight_loader layout")
+    guard = guards[0]
+    terms = guard.values if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And) else [guard]
+    if ast.unparse(terms[0]) != "'wo_a' in self.prefix":
+        raise ValueError("Unexpected 0731 Wo_a weight_loader guard")
+    if any(ast.unparse(term) == "param is self.weight" for term in terms):
+        return source
+    lines = source.splitlines(keepends=True)
+    index, end = terms[0].end_lineno - 1, terms[0].end_col_offset
+    lines[index] = lines[index][:end] + " and param is self.weight" + lines[index][end:]
+    return "".join(lines)
+
+
 def stage(native, output):
     base = native.resolve(strict=True) / "vllm_ascend"
     src = EXPERIMENT / "vllm_ascend"
@@ -198,6 +226,7 @@ def stage(native, output):
     files = {
         DSA: patch_projection((base / DSA).read_text(encoding="utf-8"), cp=False),
         CP: patch_projection((base / CP).read_text(encoding="utf-8"), cp=True),
+        LINEAR: patch_wo_a_loader((base / LINEAR).read_text(encoding="utf-8")),
         Path("envs.py"): patch_env(
             (base / "envs.py").read_text(encoding="utf-8"), (src / "envs.py").read_text(encoding="utf-8")
         ),

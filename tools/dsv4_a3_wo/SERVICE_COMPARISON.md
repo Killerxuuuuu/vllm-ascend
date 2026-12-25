@@ -19,6 +19,8 @@ python /home/xusiyuan/vllm-ascend/tools/dsv4_a3_wo/stage_0731_service.py \
 ```
 
 工具从 `/vllm-workspace/vllm-ascend` 复制原生插件及编译产物，仅在新目录接入 A/R。
+两种模式共用同一处加载修复：仅对 `wo_a.weight` 分组，`weight_scale` 和 `weight_offset` 交给原生通用加载器。
+若旧副本在加载时将 `(1, 1, 1024)` 与 `(1, 4096, 1024)` 比较，请更新移植脚本并新建副本和实验计划，无需重新量化。
 输出目录必须不存在。模式 0、2 均通过导入检查后，再使用下节的 `bench init`；导入检查不等于真权重推理。
 两个终端均使用下面的初始化命令，**替代**下节的环境设置。不要再切回实验仓库启动服务。
 

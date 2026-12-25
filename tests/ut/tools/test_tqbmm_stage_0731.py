@@ -7,7 +7,22 @@ from types import SimpleNamespace
 import pytest
 
 from compare_tqbmm_service import tree_fingerprint
-from tools.dsv4_a3_wo.stage_0731_service import CP, DSA, PREFLIGHT, patch_projection, stage
+from tools.dsv4_a3_wo.stage_0731_service import CP, DSA, LINEAR, PREFLIGHT, patch_projection, patch_wo_a_loader, stage
+
+NATIVE_LINEAR = """
+class AscendColumnParallelLinear:
+    prefix = "model.layers.0.self_attn.wo_a"
+    weight = object()
+    grouped = False
+    def weight_loader(self, param, loaded_weight):
+        if "wo_a" in self.prefix and get_ascend_device_type() != AscendDeviceType.A5:
+            if self.grouped and loaded_weight != "matrix":
+                raise ValueError("Unexpected wo_a weight shape")
+            self.grouped = True
+            return "grouped"
+        else:
+            return "base"
+"""
 
 PROJECTION = """import torch_npu
 def project(self, o_proj_input):
@@ -30,11 +45,14 @@ def test_stage_preserves_native_and_freezes_copy(tmp_path, monkeypatch, has_extr
         (base / "ops/triton/triton_utils.py").write_text("extract_slice = object()")
     (base / DSA).write_text(PROJECTION + PROJECTION.replace("def project", "def otp"))
     (base / CP).write_text(PROJECTION)
+    (base / LINEAR).write_text(NATIVE_LINEAR)
     (base / "envs.py").write_text("import os\nenv_variables: dict = {\n}\n")
     out = tmp_path / "snapshot"
     stage(native, out)
     package = out / "vllm_ascend"
     assert (base / CP).read_text() == PROJECTION
+    assert (base / LINEAR).read_text() == NATIVE_LINEAR
+    assert (package / LINEAR).read_text() == patch_wo_a_loader(NATIVE_LINEAR)
     assert (package / CP).read_text().count("tqbmm_0731.enabled") == 1
     assert (package / DSA).read_text().count("tqbmm_0731.enabled") == 2
     helper = (package / "attention/tqbmm_0731.py").read_text(encoding="utf-8")
@@ -62,6 +80,24 @@ def test_stage_preserves_native_and_freezes_copy(tmp_path, monkeypatch, has_extr
         stage(native, out)
 
 
+def test_wo_a_loader_only_groups_matrix():
+    source = patch_wo_a_loader(NATIVE_LINEAR)
+    assert patch_wo_a_loader(source) == source
+    namespace = {"get_ascend_device_type": lambda: "A3", "AscendDeviceType": SimpleNamespace(A5="A5")}
+    exec(source, namespace)
+    layer = namespace["AscendColumnParallelLinear"]()
+    assert layer.weight_loader(object(), "scale") == "base"
+    assert not layer.grouped
+    assert layer.weight_loader(layer.weight, "matrix") == "grouped"
+    assert layer.weight_loader(object(), "scale") == "base"
+    assert layer.weight_loader(object(), "offset") == "base"
+    assert layer.weight_loader(layer.weight, "matrix") == "grouped"
+    with pytest.raises(ValueError, match="Unexpected wo_a weight shape"):
+        layer.weight_loader(layer.weight, "bad matrix")
+    namespace["get_ascend_device_type"] = lambda: "A5"
+    assert layer.weight_loader(layer.weight, "matrix") == "base"
+
+
 def test_projection_dispatch_and_native_fallback():
     tree = ast.parse(patch_projection(PROJECTION, cp=True))
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
@@ -79,6 +115,10 @@ def test_projection_dispatch_and_native_fallback():
 
 
 def test_reject_wrong_image_layout():
+    with pytest.raises(ValueError, match="weight_loader layout"):
+        patch_wo_a_loader(NATIVE_LINEAR.replace("def weight_loader", "def weight_loader_v2"))
+    with pytest.raises(ValueError, match="weight_loader guard"):
+        patch_wo_a_loader(NATIVE_LINEAR.replace("self.prefix", "self.other"))
     with pytest.raises(ValueError, match="projection layout"):
         patch_projection(PROJECTION, cp=False)
     with pytest.raises(ValueError, match="projection layout"):
