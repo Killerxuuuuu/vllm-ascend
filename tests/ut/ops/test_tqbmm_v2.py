@@ -11,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 
+from diagnose_wkn512r_eager import bind_reuse_cases
 from tests.ut.ops import test_tqbmm_prepared_host as host_stubs
 from tests.ut.ops.test_tqbmm_indexing import Array, Language, Pointer
 
@@ -891,6 +892,31 @@ def test_r_dynamic_service_launch_matches_persistent_probe(host, monkeypatch):
         )
     with pytest.raises(ValueError, match="BF16"):
         plan(backend.tensor((8191, 1, 4096), "bf16"))
+
+
+def test_r_eager_reuse_preserves_launch_and_requantizes(host, monkeypatch):
+    module, backend = v2_host(host)
+    monkeypatch.setattr(
+        module, "_transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent", backend, raising=False
+    )
+    monkeypatch.setattr(module, "_pack_macro_weight", lambda w, bn: w)
+    monkeypatch.setattr(module, "_pack_nk_panels", lambda w, bk: backend.tensor((32, 256, 512), "i8"))
+    plan = module.PreparedWKN512R(backend.tensor((1, 4096, 1024), "i8"), backend.tensor((1, 1024), "f32"))
+    x = backend.tensor(plan.INPUT_SHAPE, "bf16")
+    output = backend.tensor((8192, 1, 1024), "bf16")
+    plan(x)
+    grid, args, options = backend.launches[0]
+    for case in bind_reuse_cases(module, plan, x, output):
+        for _ in range(2):
+            assert case() is output
+            actual_grid, actual, actual_options = backend.launches[-1]
+            _, q, sx = backend.quantizations[-1]
+            assert (actual_grid, actual_options) == (grid, options)
+            assert actual == (q, args[1], sx, args[3], output, *args[5:])
+    assert len(backend.quantizations) == len(backend.launches) == 5
+    output.fmt = 29
+    with pytest.raises(ValueError, match="ND storage"):
+        bind_reuse_cases(module, plan, x, output)
 
 
 def test_v2_zero_tokens_and_invalid_activation(host):

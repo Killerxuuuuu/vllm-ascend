@@ -197,7 +197,10 @@ def qbmm_reference(x, weight, sx, sw, output_dtype):
     )
 
 
-def dynamic_qbmm_reference(x, weight, sw):
+def dynamic_qbmm_reference(x, weight, sw, *, single_group_view=False):
+    """Optionally replace only the final stack by a view for the G=1 diagnostic."""
+    if single_group_view and x.shape[1] != 1:
+        raise ValueError("The no-stack diagnostic requires exactly one group")
     outputs = []
     for group in range(x.shape[1]):
         quantized, scale = torch_npu.npu_dynamic_quant(x[:, group].contiguous(), dst_type=torch.int8)
@@ -210,7 +213,7 @@ def dynamic_qbmm_reference(x, weight, sw):
                 output_dtype=x.dtype,
             )
         )
-    return torch.stack(outputs, dim=1)
+    return outputs[0].unsqueeze(1) if single_group_view else torch.stack(outputs, dim=1)
 
 
 def elapsed_ms(function, warmup, iterations, *, timing_mode="eager", graph_batch_size=DEFAULT_GRAPH_BATCH_SIZE):

@@ -6,7 +6,9 @@ import torch
 import torch_npu
 
 from benchmark_tqbmm_v2 import check_layout_graphs, layout_cases
+from diagnose_wkn512r_eager import make_cases, validate
 from tools.dsv4_a3_wo.benchmark_tqbmm import dynamic_qbmm_reference, qbmm_reference
+from vllm_ascend.ops.triton import transpose_quant_batch_matmul_v2 as v2
 from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
     WIDE_PERSISTENT,
     PreparedDynamicWoAV2,
@@ -34,6 +36,20 @@ def test_wkn512r_service_dynamic_prefill():
         x = torch.randn((8192, 1, 4096), device="npu", dtype=torch.bfloat16)
         expected = dynamic_qbmm_reference(x, weight, scale)
         torch.testing.assert_close(plan(x), expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_wkn512r_eager_cases_changed_input():
+    torch.manual_seed(0)
+    weight = torch.randint(-127, 128, (1, 1024, 4096), dtype=torch.int8, device="npu").transpose(1, 2)
+    scale = torch.rand((1, 1024), dtype=torch.float32, device="npu")
+    x = torch.randn(PreparedWKN512R.INPUT_SHAPE, device="npu", dtype=torch.bfloat16)
+    functions, output = make_cases(v2, dynamic_qbmm_reference, x, weight, weight.contiguous(), scale)
+    validate(torch, functions, output)
+    x.neg_()
+    validate(torch, functions, output)
+    with pytest.raises(ValueError, match="one group"):
+        dynamic_qbmm_reference(x.expand(-1, 2, -1), weight, scale, single_group_view=True)
 
 
 def test_v2_native_layout_abcd_graph():

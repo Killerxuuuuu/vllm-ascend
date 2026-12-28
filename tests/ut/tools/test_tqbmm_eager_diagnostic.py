@@ -11,6 +11,47 @@ from unittest.mock import Mock, patch
 import pytest
 
 import diagnose_tqbmm_eager as diagnostic
+import diagnose_wkn512r_eager as wkn
+
+
+def test_wkn_dry_run_and_invalid_settings(tmp_path, capsys):
+    output = tmp_path / "unused"
+    argv = ["--quant-model", "unused", "--output", str(output), "--dry-run"]
+    wkn.main(argv)
+    assert tuple(json.loads(capsys.readouterr().out)["cases"]) == wkn.CASES
+    assert not output.exists()
+    for invalid in (["--seeds", "1", "1"], ["--iterations", "0"], ["--repeats", "0"], ["--tp-rank", "8"]):
+        with pytest.raises(SystemExit):
+            wkn.parse_args([*argv, *invalid])
+
+
+def test_wkn_balanced_order_and_contiguous_baseline(monkeypatch):
+    calls = []
+    functions = {name: Mock() for name in wkn.CASES}
+    samples = {name: [] for name in wkn.CASES}
+    args = SimpleNamespace(warmup=2, repeats=len(wkn.CASES), iterations=10)
+    monkeypatch.setattr(wkn, "measure", lambda function, npu, iterations: calls.append(function))
+    wkn.time_cases(functions, None, args, samples)
+    for index, name in enumerate(wkn.CASES):
+        assert functions[name].call_count == args.warmup
+        assert len(samples[name]) == args.repeats
+        assert set(calls[index :: len(wkn.CASES)]) == set(functions.values())
+    medians = {name: {"wall_us": 40 if name == wkn.BASELINE else 50} for name in wkn.CASES}
+    rows = {row["implementation"]: row for row in wkn.summary_rows(1, medians)}
+    assert rows[wkn.BASELINE]["wall_minus_contiguous_us"] == 0
+    assert rows["R_WKN512R"]["wall_minus_contiguous_us"] == 10
+    assert rows["R_WKN512R"]["contiguous_over_case"] == 0.8
+
+
+def test_wkn_strict_failure_prevents_timing(monkeypatch):
+    torch = Mock()
+    torch.testing.assert_close = Mock(side_effect=AssertionError("bad output"))
+    v2 = SimpleNamespace(torch=torch, PreparedWKN512R=Mock())
+    functions = {name: Mock() for name in wkn.CASES}
+    monkeypatch.setattr(wkn, "make_cases", lambda *args: (functions, Mock()))
+    with patch.object(wkn, "time_cases") as timer, pytest.raises(AssertionError, match="A_contiguous"):
+        wkn.run_seed(v2, None, SimpleNamespace(device="npu:0"), 0, None, None, None, {})
+    timer.assert_not_called()
 
 
 def test_defaults():

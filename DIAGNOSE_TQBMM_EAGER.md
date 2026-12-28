@@ -1,5 +1,30 @@
 # A3 TQBMM Eager 开销拆分
 
+## WKN512R：8192 tokens，含动态量化
+
+在仓库根目录执行，指定真实的 0731 INT8 wo_a 权重和一个不存在的输出目录：
+
+```bash
+python -u diagnose_wkn512r_eager.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --device npu:0 --layer 0 --tp-size 8 --tp-rank 0 --seeds 0 1 \
+  --warmup 20 --iterations 100 --repeats 12
+```
+
+每条路径均从同一 BF16 输入开始，每次调用都执行动态量化，返回 BF16 [8192,1,1024]。
+计时前校验原输入和变更后的输入，计时后再校验一次；每轮轮换顺序。权重准备、编译和校验不计时。
+
+- A_composition 使用原始转置权重；A_contiguous 在计时前整理为连续 ND 权重。
+- A_no_stack 仅将 A_contiguous 最后的 stack 改为单组 unsqueeze 视图。
+- R_WKN512R 使用原版 PreparedWKN512R；R_preallocated 保留检查，复用一个固定输出。
+- R_direct_launch 进一步提前绑定固定参数和 JIT 入口，仍逐次检查量化结果。两条复用路径仅限单流串行诊断。
+
+查看 `summary.csv` 中各 seed 的中位数。以 A_contiguous 为基准，
+`wall_minus_contiguous_us` 为负或 `contiguous_over_case` 大于 1 表示更快。
+每个 seed 的 `result.json` 记录权重 stride 和格式，`timings.csv` 记录每轮原始值。
+这里不包含整网调度和层缓存查询；Host 与 Stream 计时重叠，不能相加。
+
+## 预量化输入诊断
+
 `diagnose_tqbmm_eager.py` 是独立诊断脚本，不修改生产接口、JIT kernel、量化逻辑或默认参数。
 不启动模型服务，不重新量化权重，不启用 profiler。
 
