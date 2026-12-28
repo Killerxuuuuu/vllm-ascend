@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton import transpose_quant_batch_matmul_v2 as v2
 from vllm_ascend.ops.triton.transpose_quant_batch_matmul_v2 import (
     WIDE_PERSISTENT,
     WIDE_R_EXPERIMENTS,
+    WIDE_R_SUPPLY,
     PreparedDynamicWoAV2,
     PreparedMacroTQBMMV2,
     PreparedTQBMMV2,
@@ -128,7 +129,7 @@ def test_macro_persistent_wide_exact_replay(variant):
     )
 
 
-@pytest.mark.parametrize("variant", WIDE_R_EXPERIMENTS)
+@pytest.mark.parametrize("variant", (*WIDE_R_EXPERIMENTS, *WIDE_R_SUPPLY))
 @torch.inference_mode()
 def test_r_experiment_exact_and_changed_replay(variant):
     torch.manual_seed(31)
@@ -146,6 +147,12 @@ def test_r_experiment_exact_and_changed_replay(variant):
     plan.output.fill_(float("nan"))
     torch.testing.assert_close(run().cpu(), golden, atol=0, rtol=0)
     check_layout_graphs(torch, {variant: run}, q, golden_cpu=golden)
+
+
+@pytest.mark.parametrize("variant", WIDE_R_SUPPLY)
+def test_r_supply_ragged_replay(variant):
+    # 13 x 2 tiles, two programs handle a second tile with a partial final row.
+    _check_macro_panel_replay(1537, 1, 2048, 259, lambda plan: plan.bind_structure_probe(variant))
 
 
 @pytest.mark.parametrize("t", [512, 641])

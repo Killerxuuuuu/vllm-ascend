@@ -266,6 +266,53 @@ def test_r_sweep_expands_to_isolated_workers(tmp_path, capsys):
             runner.parse_args([*common, *options])
 
 
+def test_supply_sweep_isolated_workers_and_profile_targets(tmp_path, capsys):
+    args = ["--output", str(tmp_path / "out"), "--quant-model", ".", "--r-supply", "--timing-mode", "graph"]
+    runner.main([*args, "--dry-run"])
+    workers = [runner.parse_args(c[3:]) for c in json.loads(capsys.readouterr().out)["commands"]]
+    cases = ["WKN512R-on", "WKN512RW-on", "WKN512RWL-on", "WKN512RA-on", "WKN512RAW-on", "WKN512RA512-on"]
+    assert [(w.structure_cases, w.tokens, w.seeds) for w in workers] == [
+        ([name], [8192], [seed]) for name in cases for seed in (0, 1)
+    ]
+    assert all(w.worker and w.macro_bind_off and w.l0_panel_ab for w in workers)
+    profile = runner.parse_args([*args, "--tokens", "7680", "8192", "--profile-metric", "PipeUtilization"])
+    assert profile.structure_cases == ["B", "I", *cases] and profile.tokens == [7680, 8192]
+    for extra in (["--r-sweep"], ["--structure-cases", "K"], ["--profile-targets", "B"]):
+        with pytest.raises(SystemExit):
+            runner.parse_args([*args, *extra])
+
+
+@pytest.mark.parametrize("ak,bk", [(512, 512), (1024, 256), (1024, 512)])
+def test_supply_source_panel_counts(ak, bk):
+    cost = runner.supply_cost(8192, 1, 4096, 1024, (128, 256, bk), {"AK": ak})
+    assert cost["x_loads_per_tile"] == 4096 // ak and cost["w_loads_per_tile"] == 4096 // bk
+    assert cost["dots_per_x_panel"] == ak // bk
+    assert cost["x_panel_bytes"] * cost["x_loads_per_tile"] == 128 * 4096
+    assert cost["w_panel_bytes"] * cost["w_loads_per_tile"] == 256 * 4096
+    assert cost["input_bytes"] == 384 * 2**20
+
+
+def test_supply_timeout_keeps_baseline_csv(tmp_path, monkeypatch):
+    out = tmp_path / "supply"
+
+    def run(command, *unused):
+        case = command[command.index("--structure-cases") + 1]
+        if case != "WKN512R-on":
+            raise runner.WorkerFailure("supply timeout", "timeout")
+        times = {"composition": 0.67, "native_prepacked": 0.58, runner.L0_QUAD_CASE: 0.98, case: 0.62}
+        return {
+            "T": 8192, "seed": 0, "timings": {"graph": {"prequantized": {"median_ms": times}}},
+            "layout_abcd": {"target": case, "probe": case, "probe_dtype": "bfloat16"},
+        }
+
+    monkeypatch.setattr(runner, "run_worker", run)
+    with pytest.raises(runner.WorkerFailure, match="supply timeout"):
+        runner.main(["--quant-model", ".", "--output", str(out), "--r-supply", "--seeds", "0"])
+    with (out / "layout_comparison.csv").open(encoding="utf-8") as handle:
+        row, = csv.DictReader(handle)
+    assert row["probe"] == "WKN512R-on" and float(row["probe_minus_B_us"]) == pytest.approx(40)
+
+
 @pytest.mark.parametrize("case", runner.STRUCTURE_CASES)
 def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, case):
     args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "P1", "N-on"])
@@ -363,6 +410,8 @@ def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, targ
             suffix = "" if target == "I" else "_probe"
             if target in ("PA", "PAK", "AN-on", "AKN-on"):
                 suffix += "_asymmetric"
+            elif target in runner.R_SUPPLY_CASES:
+                suffix += "_r_supply"
             elif target.startswith(("PWK512", "WKN512")) and target not in ("PWK512", "WKN512-on"):
                 suffix += "_persistent"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")

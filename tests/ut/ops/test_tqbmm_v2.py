@@ -210,7 +210,20 @@ def test_rs_full_shape_grid_and_weight_panel_addresses():
     assert visited == [tile for pid in range(24) for tile in range(pid, 256, 24)]
 
 
-def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=None, programs=None, r_options=None):
+@pytest.mark.parametrize("mode,ak,bk,lookahead", [
+    ("RW", 512, 512, False), ("RWL", 512, 512, True), ("RA", 1024, 256, False),
+    ("RAW", 1024, 256, True), ("RA512", 1024, 512, False),
+])
+@pytest.mark.parametrize("shape,programs", [((128, 1, 4096, 256), 1), ((129, 2, 2048, 259), 3)])
+def test_r_supply_exact_panel_traffic_and_order(mode, ak, bk, lookahead, shape, programs):
+    _check_macro_kernel(
+        shape, bk, False, True, probe=f"WKN512{mode}", programs=programs, supply=(ak, lookahead)
+    )
+
+
+def _check_macro_kernel(
+    shape, bk, packed, tile_major, w_lookahead=False, probe=None, programs=None, r_options=None, supply=None
+):
     t, g, k, n = shape
     asymmetric = probe in ("PA", "PAK", "AN", "AKN")
     wide = (probe or "").startswith(("PWK", "WKN"))
@@ -258,7 +271,14 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
                     assert r_options and r_options[1]
                     return super().load(pointer, True, 0)
                 return super().load(pointer, mask, other)
-            if asymmetric or wide:
+            if supply:
+                if np.shares_memory(pointer.base.storage, x_buf):
+                    assert pointer.block == (bm, supply[0])
+                    events.append(("x", pointer.offsets[1] // supply[0]))
+                else:
+                    assert pointer.block == (bn, bk)
+                    events.append(("w", pointer.offsets[0] // bn))
+            elif asymmetric or wide:
                 events.append(("load", pointer.block))
             else:
                 events.append("panel")
@@ -278,7 +298,11 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
 
         @staticmethod
         def extract_slice(*args):
-            assert not wide, "wide direct dots must not slice the panels or the accumulator"
+            if supply:
+                assert supply[0] > bk and args[0].shape == (bm, supply[0])
+                assert args[2] == (bm, bk)
+            else:
+                assert not wide, "wide direct dots must not slice the panels or the accumulator"
             return V2Language.extract_slice(*args)
 
         def store(self, pointer, value, mask=None):
@@ -300,7 +324,28 @@ def _check_macro_kernel(shape, bk, packed, tile_major, w_lookahead=False, probe=
     for group in range(g):
         for pid in range(programs or mt * nt):
             kernels = load_kernel_namespace(BlockLanguage(pid, group))
-            if r_options:
+            if supply:
+                events.clear()
+                ak, lookahead = supply
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply"](
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk, programs, ak, lookahead,
+                )
+                # Independent per-dot oracle: no duplicate W at a new X panel,
+                # no read beyond the final panel, no state shared across tiles.
+                order = [("w", 0)] if lookahead else []
+                for j in range(k // bk):
+                    if not lookahead and ak == bk:
+                        order.append(("w", j))
+                    if j * bk % ak == 0:
+                        order.append(("x", j * bk // ak))
+                    if lookahead and j + 1 < k // bk:
+                        order.append(("w", j + 1))
+                    if not lookahead and ak != bk:
+                        order.append(("w", j))
+                    order.append("dot")
+                order += ["scale", "scale", "store"]
+                assert events == order * len(range(pid, mt * nt, programs))
+            elif r_options:
                 events.clear()
                 unroll, specialize = r_options
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_unroll"](
@@ -805,18 +850,21 @@ def test_wide_binding_reuses_panels_and_checks_grid(host, monkeypatch, probe):
     ("WKN", "R"), ("WKN", "R2"), ("WKN", "F"), ("WKN", "V"), ("WKN", "FV"),
     ("WKN", "RU2"), ("WKN", "RU4"), ("WKN", "RU8"), ("WKN", "RS"),
     ("WKN", "RSU2"), ("WKN", "RSU4"), ("WKN", "RSU8"),
+    ("WKN", "RW"), ("WKN", "RWL"), ("WKN", "RA"), ("WKN", "RAW"), ("WKN", "RA512"),
 ])
 def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, prefix, mode):
     module, backend = v2_host(host)
     module.torch.int32 = "i32"
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent = backend
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe_r_unroll = backend
+    module._transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply = backend
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe = backend
     x, w = backend.tensor((8192, 1, 4096), "i8"), backend.tensor((1, 4096, 1024), "i8")
     sx, sw = backend.tensor((8192, 1), "f32"), backend.tensor((1, 1024), "f32")
     narrow = backend.tensor((1, 8, 4096, 128), "i8")
     wide = backend.tensor((1, 4, 4096, 256), "i8")
-    nk = backend.tensor((32, 256, 512), "i8")
+    bk = 256 if mode in ("RA", "RAW") else 512
+    nk = backend.tensor((4 * (4096 // bk), 256, bk), "i8")
     copies = []
     monkeypatch.setattr(module, "_pack_macro_weight", lambda *_: narrow)
     monkeypatch.setattr(module, "_widen_macro_panels", lambda src: copies.append(src) or wide)
@@ -833,9 +881,16 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     assert not backend.launches
     out = run()
     assert out is run() and (out is plan.output) == (prefix == "WKN")
-    assert copies == [narrow, (wide, 512)]
+    assert copies == [narrow, (wide, bk)]
     for grid, args, options in backend.launches:
         assert grid == (24, 1) and args[1] is nk and args[4] is out
+        if mode.startswith(("RW", "RA")):
+            assert variant in module.WIDE_R_SUPPLY
+            assert options == dict(
+                BM=128, BN=256, BK=bk, PROGRAMS=24, AK=1024 if mode.startswith("RA") else 512,
+                LOOKAHEAD=mode in ("RWL", "RAW"), num_stages=2,
+            )
+            continue
         if mode.startswith(("RS", "RU")):
             assert options == dict(
                 BM=128, BN=256, BK=512, PROGRAMS=24, SPECIALIZE=mode.startswith("RS"),
@@ -857,6 +912,9 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     (8192, 1, 4096, 1023, "WKN512RSU8"),
     (8192, 1, 3072, 1024, "WKN512RU4"),
     (8192, 1, 2048, 1024, "WKN512RU8"),
+    (8192, 1, 5120, 1024, "WKN512RWL"),
+    (8192, 1, 8192, 1024, "WKN512RAW"),
+    (8192, 1, 1536, 1024, "WKN512RA512"),
 ])
 def test_r_experiment_rejects_invalid_shape_before_repacking(host, monkeypatch, t, g, k, n, variant):
     module, backend = v2_host(host)
@@ -866,7 +924,7 @@ def test_r_experiment_rejects_invalid_shape_before_repacking(host, monkeypatch, 
         backend.tensor((t, g), "f32"), backend.tensor((g, n), "f32"),
         block_shape=(128, 128, 128), num_stages=2, tile_major_weight=True,
     )
-    with pytest.raises(ValueError, match="RS requires|requires K divisible"):
+    with pytest.raises(ValueError, match="RS requires|requires K divisible|W lookahead requires"):
         plan.bind_structure_probe(variant)
     assert not backend.launches
 

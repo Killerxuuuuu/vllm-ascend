@@ -33,10 +33,11 @@ R_SWEEP = (
     "WKN512R-on", "WKN512RU2-on", "WKN512RU4-on", "WKN512RU8-on",
     "WKN512RS-on", "WKN512RSU2-on", "WKN512RSU4-on", "WKN512RSU8-on",
 )
+R_SUPPLY_CASES = ("WKN512RW-on", "WKN512RWL-on", "WKN512RA-on", "WKN512RAW-on", "WKN512RA512-on")
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
     "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
-    *R_SWEEP, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
+    *R_SWEEP, *R_SUPPLY_CASES, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
 )
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
@@ -59,7 +60,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quant-model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory, never overwrite an existing run")
-    parser.add_argument("--tokens", type=int, nargs="+", help="Default: 1024 8192; RS and --r-sweep: 8192 only")
+    parser.add_argument("--tokens", type=int, nargs="+", help="Default: 1024 8192; R sweeps default to 8192")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--device", default="npu:0")
     parser.add_argument("--layer", type=int, default=0)
@@ -78,9 +79,14 @@ def parse_args(argv=None):
     parser.add_argument("--timing-mode", choices=["eager", "graph", "both"], default="both")
     parser.add_argument("--timeout", type=int, default=900, help="Timeout per fresh T/seed process, seconds")
     parser.add_argument("--check-only", action="store_true")
-    parser.add_argument(
+    sweeps = parser.add_mutually_exclusive_group()
+    sweeps.add_argument(
         "--r-sweep", action="store_true",
         help="Compare WKN512R with K unroll 2/4/8, fixed-shape RS and combinations at T=8192.",
+    )
+    sweeps.add_argument(
+        "--r-supply", action="store_true",
+        help="Compare R with RW/RWL (W first/lookahead) and RA/RAW/RA512 (asymmetric X/W panels).",
     )
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
@@ -130,10 +136,12 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.r_sweep:
+    if args.r_sweep or args.r_supply:
         if args.structure_cases or args.profile_targets or args.worker:
-            parser.error("--r-sweep replaces --structure-cases and --profile-targets in the parent")
-        args.structure_cases = list(R_SWEEP)
+            parser.error("R sweeps replace --structure-cases and --profile-targets in the parent")
+        args.structure_cases = list(R_SWEEP) if args.r_sweep else ["WKN512R-on", *R_SUPPLY_CASES]
+        if args.tokens is None:
+            args.tokens = [R_SWEEP_TOKENS]
     if args.profile_targets:
         if not args.profile_metric or args.structure_cases:
             parser.error("--profile-targets requires --profile-metric and replaces --structure-cases")
@@ -379,6 +387,21 @@ def tile_cost(t, g, k, n, bm, bn, bk):
     }
 
 
+def supply_cost(t, g, k, n, tile, schedule):
+    """Source panel requests, excluding padding effects on physical transactions."""
+    bm, bn, bk = tile
+    ak = schedule["AK"]
+    cost = tile_cost(t, g, k, n, bm, bn, bk)
+    cost.update(
+        x_loads_per_tile=k // ak,
+        w_loads_per_tile=k // bk,
+        x_panel_bytes=bm * ak,
+        w_panel_bytes=bn * bk,
+        dots_per_x_panel=ak // bk,
+    )
+    return cost
+
+
 def worker(args):
     # Worker isolation: no torch/vLLM imports in the orchestration process.
     import torch
@@ -502,6 +525,11 @@ def worker(args):
                         tiles_per_group = prediction["tiles"] // groups
                         schedule = wide_schedule(variant, tiles_per_group)
                         if schedule:
+                            if "AK" in schedule:
+                                layout_metadata.update(
+                                    a_panel_k=schedule["AK"],
+                                    predicted_probe=supply_cost(tokens, groups, inner, columns, tile, schedule),
+                                )
                             programs = schedule["PROGRAMS"]
                             pairs = tiles_per_group // (2 * programs) if schedule.get("PAIR") else 0
                             layout_metadata.update(
@@ -968,6 +996,9 @@ def main(argv=None):
             write_json(args.output / "results.json", payload)
             if args.profile_metric and args.structure_cases:
                 write_summary(args.output / "profile_summary.csv", payload["reports"], structure_profile_rows)
+            elif args.r_supply and not args.check_only:
+                # Keep the completed R controls even if a later compilation hangs.
+                write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)
         if not args.profile_metric:
             write_summary(args.output / "timings.csv", payload["reports"], timing_rows)
             write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)

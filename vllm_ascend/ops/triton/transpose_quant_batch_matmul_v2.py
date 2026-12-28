@@ -26,6 +26,8 @@ L0_QUAD_PANEL_K = 1024
 # Opt-in probes only: 128 KiB per INT32 accumulator.
 WIDE_MN = (128, 256)
 WIDE_PROGRAMS = 24
+WIDE_R_SUPPLY = ("WKN512RW", "WKN512RWL", "WKN512RA", "WKN512RAW", "WKN512RA512")
+MAX_SUPPLY_LOOKAHEAD_K = 4096  # At most 16 statically scheduled NK weight panels.
 WIDE_R_EXPERIMENTS = (
     "WKN512RU2", "WKN512RU4", "WKN512RU8",
     "WKN512RS", "WKN512RSU2", "WKN512RSU4", "WKN512RSU8",
@@ -41,16 +43,22 @@ ASYM_PROBES = ("PA", "PAK", "AN", "AKN")
 
 
 def wide_dot_tile(variant):
-    """Return the source dot shape for the opt-in, symmetric wide-N probes."""
-    if variant in ("PWK256", "WKN256"):
+    """Source dot shape, not necessarily the X panel width."""
+    if variant in ("PWK256", "WKN256", "WKN512RA", "WKN512RAW"):
         return (*WIDE_MN, 256)
-    if variant in ("PWK512", "WKN512", *WIDE_PERSISTENT, *WIDE_R_EXPERIMENTS):
+    if variant in ("PWK512", "WKN512", *WIDE_PERSISTENT, *WIDE_R_EXPERIMENTS, *WIDE_R_SUPPLY):
         return (*WIDE_MN, 512)
     return None
 
 
 def wide_schedule(variant, tiles_per_group):
     """Static launch options shared by the binding and the benchmark report."""
+    if variant in WIDE_R_SUPPLY:
+        return dict(
+            PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
+            AK=ASYM_A_K if variant.startswith("WKN512RA") else wide_dot_tile(variant)[2],
+            LOOKAHEAD=variant in ("WKN512RWL", "WKN512RAW"),
+        )
     if variant in WIDE_R_EXPERIMENTS:
         return dict(
             PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
@@ -662,6 +670,77 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent(
 
 
 @triton.jit
+def _v2_supply_x(a0, step, T: tl.constexpr, BM: tl.constexpr, AK: tl.constexpr):
+    ap = tl.advance(a0, (0, step * AK))
+    if T % BM == 0:
+        return tl.load(ap)
+    else:
+        return tl.load(ap, boundary_check=(0, 1), padding_option="zero")
+
+
+@triton.jit
+def _v2_supply_dot(a, w, acc, PART: tl.constexpr, BM: tl.constexpr, AK: tl.constexpr, BK: tl.constexpr):
+    # NK weight panels are already dot-sized. Only the larger X panel is sliced.
+    if AK == BK:
+        lhs = a
+    else:
+        lhs = extract_slice(a, (0, PART * BK), (BM, BK), (1, 1))
+    return tl.dot(lhs, tl.trans(w), acc, out_dtype=tl.int32)
+
+
+@triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    PROGRAMS: tl.constexpr, AK: tl.constexpr, LOOKAHEAD: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    group = tl.program_id(1).to(tl.int64)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    tiles: tl.constexpr = ((T + BM - 1) // BM) * nt
+    parts: tl.constexpr = AK // BK
+    x = x_ptr + group * SXG
+    sx = sx_ptr + group * SSXG
+    sw = sw_ptr + group * SSWG
+    y = y_ptr + group * N
+    for offset in range(0, tiles - pid, PROGRAMS):
+        tile = pid + offset
+        panel = w_ptr + (group * nt + tile % nt) * K * BN
+        a0 = tl.make_block_ptr(x, (T, K), (SXT, SXK), (tile // nt * BM, 0), (BM, AK), (1, 0))
+        b0 = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (0, 0), (BN, BK), (1, 0))
+        acc = tl.zeros((BM, BN), dtype=tl.int32)
+        if LOOKAHEAD:
+            # As in J, never carry a CBUF tensor through a dynamic loop backedge.
+            # Prime once per output tile, including across X panel boundaries,
+            # and consume the last W without issuing an out-of-range load.
+            pending = tl.load(b0)
+            for step in tl.static_range(K // AK):
+                a = _v2_supply_x(a0, step, T, BM, AK)
+                for part in tl.static_range(parts):
+                    current = pending
+                    if step * parts + part + 1 < K // BK:
+                        pending = tl.load(tl.advance(b0, ((step * parts + part + 1) * BN, 0)))
+                    acc = _v2_supply_dot(a, current, acc, part, BM, AK, BK)
+        elif AK == BK:
+            # RW: request the current W before X; no speculative load.
+            for step in range(K // BK):
+                w = tl.load(tl.advance(b0, (step * BN, 0)))
+                a = _v2_supply_x(a0, step, T, BM, AK)
+                acc = _v2_supply_dot(a, w, acc, 0, BM, AK, BK)
+        else:
+            # RA/RA512: one X panel feeds four/two whole NK panels.
+            for step in range(K // AK):
+                a = _v2_supply_x(a0, step, T, BM, AK)
+                for part in tl.static_range(parts):
+                    w = tl.load(tl.advance(b0, ((step * parts + part) * BN, 0)))
+                    acc = _v2_supply_dot(a, w, acc, part, BM, AK, BK)
+        _v2_wide_store(sx, sw, y, tile, acc, T, G, N, nt, SSXT, SSWN, BM, BN, False)
+
+
+@triton.jit
 def _v2_r_reduce(
     x, w, tile, T: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, SXT: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, UNROLL: tl.constexpr,
@@ -920,6 +999,8 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
             bk = ASYM_B_K if asymmetric else dot_k
             grid = (triton.cdiv(t, bm) * triton.cdiv(n, bn), g)
             schedule = wide_schedule(variant, grid[0])
+            if variant in WIDE_R_SUPPLY and schedule["LOOKAHEAD"] and k > MAX_SUPPLY_LOOKAHEAD_K:
+                raise ValueError(f"W lookahead requires K <= {MAX_SUPPLY_LOOKAHEAD_K}")
             if variant in WIDE_R_EXPERIMENTS:
                 if schedule["SPECIALIZE"] and (
                     (t, g, k, n) != (*PreparedWKN512R.INPUT_SHAPE, PreparedWKN512R.COLUMNS)
@@ -947,6 +1028,16 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
         if schedule:
             persistent_grid = (schedule["PROGRAMS"], g)
+            if variant in WIDE_R_SUPPLY:
+
+                def run_supply():
+                    _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply[persistent_grid](
+                        *arguments, BM=bm, BN=bn, BK=bk, num_stages=self._num_stages, **schedule
+                    )
+                    return output
+
+                return run_supply
+
             if variant in WIDE_R_EXPERIMENTS:
 
                 def run_r_experiment():

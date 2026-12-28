@@ -589,3 +589,36 @@ cat "$RUN/timing/layout_comparison.csv"
 比较同一 seed 的 `probe_ms` 与原版 R；`A_over_probe > 1` 表示快于拼接，
 `probe_minus_B_us` 为相对 B 多用的微秒数（负值表示更快）。如需只测部分候选，
 用 `--structure-cases WKN512R-on WKN512RSU2-on` 替换 `--r-sweep`。
+
+## R 的权重预读与非对称面板对照
+
+`--r-supply` 仅在单算子实验中启用。默认 T=8192，每个候选在独立进程中与 A/B/I 同测；
+输入已量化，权重按候选的 W 面板宽度提前打包为 NK，计时不含打包和动态量化。
+保留 R 的 128×256 输出块、常驻调度、INT32 累加、缩放顺序和 BF16 输出。
+
+| 候选 | X 面板 K | W 面板 K / dot K | 每块 X/W 加载次数（K=4096） | 源码调度 |
+| --- | ---: | ---: | ---: | --- |
+| WKN512R-on | 512 | 512 | 8 / 8 | 原版 R |
+| WKN512RW-on | 512 | 512 | 8 / 8 | 先读同一步 W，再读 X |
+| WKN512RWL-on | 512 | 512 | 8 / 8 | 当前 dot 前请求下一块 W |
+| WKN512RA-on | 1024 | 256 | 4 / 16 | X 分四段，W 整块参与 dot |
+| WKN512RAW-on | 1024 | 256 | 4 / 16 | RA 加跨 X 面板的 W 预读 |
+| WKN512RA512-on | 1024 | 512 | 4 / 8 | X 分两段，保持 R 的 dot K |
+
+所有方案要求 K 是 1024 的正整数倍。RWL 和 RAW 仅支持 K ≤ 4096：
+为避免把 W 面板作为动态循环的跨迭代变量传递给编译器，静态展开 K 循环，
+每个输出块仅预读第一个 W，随后在当前 dot 前请求下一个 W，最后一个 dot 不再预读。
+因此速度差异也包含展开的影响。实际 MTE2 发射顺序和 Cube 等待时间需用仿真确认。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-R-supply.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --r-supply --device npu:0 --tokens 8192 --seeds 0 1 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+cat "$RUN/timing/layout_comparison.csv"
+```
+
+每个计时 worker 成功后更新 CSV。先看同一 seed 的 `probe_ms` 是否低于原版 R，
+再比较 `probe_minus_B_us`。只复测部分候选时，用 `--structure-cases` 后接表中的完整名称
+替换 `--r-supply`。单独采集 PMU 时可改用 `--profile-targets B WKN512R-on WKN512RA-on`
+及 `--profile-metric PipeUtilization`，选择新的输出目录。
