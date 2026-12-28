@@ -26,6 +26,10 @@ L0_QUAD_PANEL_K = 1024
 # Opt-in probes only: 128 KiB per INT32 accumulator.
 WIDE_MN = (128, 256)
 WIDE_PROGRAMS = 24
+WIDE_R_EXPERIMENTS = (
+    "WKN512RU2", "WKN512RU4", "WKN512RU8",
+    "WKN512RS", "WKN512RSU2", "WKN512RSU4", "WKN512RSU8",
+)
 WIDE_PERSISTENT = (
     "PWK512R", "PWK512R2", "PWK512F",
     "WKN512R", "WKN512R2", "WKN512F", "WKN512V", "WKN512FV",
@@ -40,13 +44,19 @@ def wide_dot_tile(variant):
     """Return the source dot shape for the opt-in, symmetric wide-N probes."""
     if variant in ("PWK256", "WKN256"):
         return (*WIDE_MN, 256)
-    if variant in ("PWK512", "WKN512") or variant in WIDE_PERSISTENT:
+    if variant in ("PWK512", "WKN512", *WIDE_PERSISTENT, *WIDE_R_EXPERIMENTS):
         return (*WIDE_MN, 512)
     return None
 
 
 def wide_schedule(variant, tiles_per_group):
     """Static launch options shared by the binding and the benchmark report."""
+    if variant in WIDE_R_EXPERIMENTS:
+        return dict(
+            PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
+            UNROLL=int(variant[-1]) if "U" in variant else 1,
+            SPECIALIZE=variant.startswith("WKN512RS"),
+        )
     if variant not in WIDE_PERSISTENT:
         return None
     return dict(
@@ -652,6 +662,87 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent(
 
 
 @triton.jit
+def _v2_r_reduce(
+    x, w, tile, T: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, SXT: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, UNROLL: tl.constexpr,
+):
+    # Unroll consecutive panels, keeping a single ordered INT32 accumulation.
+    steps: tl.constexpr = K // BK
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    if UNROLL == 1:
+        acc = _v2_wide_reduce(x, w, tile, acc, 0, steps, T, K, NT, SXT, BM, BN, BK)
+    elif steps == UNROLL:
+        for step in tl.static_range(UNROLL):
+            a, b = _v2_wide_load(x, w, tile, step, T, K, NT, SXT, BM, BN, BK)
+            acc = tl.dot(a, tl.trans(b), acc, out_dtype=tl.int32)
+    else:
+        for base in range(0, steps, UNROLL):
+            for lane in tl.static_range(UNROLL):
+                a, b = _v2_wide_load(x, w, tile, base + lane, T, K, NT, SXT, BM, BN, BK)
+                acc = tl.dot(a, tl.trans(b), acc, out_dtype=tl.int32)
+    return acc
+
+
+@triton.jit
+def _v2_r_full_tile(
+    x, panel, sx, ws, y, row_tile, cols,
+    T: tl.constexpr, K: tl.constexpr, N: tl.constexpr, SXT: tl.constexpr, SSXT: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, UNROLL: tl.constexpr,
+):
+    rows = row_tile * BM + tl.arange(0, BM)
+    xs = tl.load(sx + rows.to(tl.int64) * SSXT)
+    # The panel already points to this program's sole N tile (NT=1).
+    acc = _v2_r_reduce(x, panel, row_tile, T, K, 1, SXT, BM, BN, BK, UNROLL)
+    result = (acc.to(tl.float32) * ws[None, :]) * xs[:, None]
+    tl.store(y + rows[:, None] * N + cols[None, :], result.to(y.dtype.element_ty))
+
+
+@triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_unroll(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    PROGRAMS: tl.constexpr, UNROLL: tl.constexpr, SPECIALIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    tiles: tl.constexpr = ((T + BM - 1) // BM) * nt
+    if SPECIALIZE:
+        # 24 programs advance by six rows of four N tiles. Keep W's address
+        # and scale invariant across ten full waves and the 16-tile drain.
+        waves: tl.constexpr = tiles // PROGRAMS
+        row_step: tl.constexpr = PROGRAMS // nt
+        first_row = pid // nt
+        col = pid % nt
+        cols = col * BN + tl.arange(0, BN)
+        panel = w_ptr + col * K * BN
+        ws = tl.load(sw_ptr + cols.to(tl.int64) * SSWN)
+        for wave in range(waves):
+            _v2_r_full_tile(
+                x_ptr, panel, sx_ptr, ws, y_ptr, first_row + wave * row_step, cols,
+                T, K, N, SXT, SSXT, BM, BN, BK, UNROLL,
+            )
+        if pid < tiles % PROGRAMS:
+            _v2_r_full_tile(
+                x_ptr, panel, sx_ptr, ws, y_ptr, first_row + waves * row_step, cols,
+                T, K, N, SXT, SSXT, BM, BN, BK, UNROLL,
+            )
+    else:
+        group = tl.program_id(1).to(tl.int64)
+        x = x_ptr + group * SXG
+        w = w_ptr + group * nt * K * BN
+        sx = sx_ptr + group * SSXG
+        sw = sw_ptr + group * SSWG
+        y = y_ptr + group * N
+        for offset in range(0, tiles - pid, PROGRAMS):
+            tile = pid + offset
+            acc = _v2_r_reduce(x, w, tile, T, K, nt, SXT, BM, BN, BK, UNROLL)
+            _v2_wide_store(sx, sw, y, tile, acc, T, G, N, nt, SSXT, SSWN, BM, BN, False)
+
+
+@triton.jit
 def _transpose_quant_batch_matmul_v2_kernel_macro_probe_asymmetric(
     x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
     T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
@@ -821,12 +912,23 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         if not k or not t:
             raise ValueError("Structure probes require nonempty T and K")
         grid = self._grid
+        schedule = None
         if asymmetric or wide:
             bm, bn, dot_k = wide or ASYM_TILE
             if n > (1 << 31) - bn:
                 raise ValueError("Wide column tile exceeds the signed 32-bit offset range")
             bk = ASYM_B_K if asymmetric else dot_k
             grid = (triton.cdiv(t, bm) * triton.cdiv(n, bn), g)
+            schedule = wide_schedule(variant, grid[0])
+            if variant in WIDE_R_EXPERIMENTS:
+                if schedule["SPECIALIZE"] and (
+                    (t, g, k, n) != (*PreparedWKN512R.INPUT_SHAPE, PreparedWKN512R.COLUMNS)
+                    or schedule["PROGRAMS"] % (n // bn)
+                ):
+                    raise ValueError("RS requires [T,G,K,N]=[8192,1,4096,1024] and whole N rows per wave")
+                group_k = bk * schedule["UNROLL"]
+                if k % group_k:
+                    raise ValueError(f"{variant} requires K divisible by {group_k}")
             packed = _widen_macro_panels(packed)
         panel_nk = "K" in variant
         if panel_nk:
@@ -843,9 +945,17 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
                 )
         # Drop logical W strides; only the static packed layout is addressed.
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
-        schedule = wide_schedule(variant, grid[0])
         if schedule:
             persistent_grid = (schedule["PROGRAMS"], g)
+            if variant in WIDE_R_EXPERIMENTS:
+
+                def run_r_experiment():
+                    _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_unroll[persistent_grid](
+                        *arguments, BM=bm, BN=bn, BK=bk, num_stages=self._num_stages, **schedule
+                    )
+                    return output
+
+                return run_r_experiment
 
             def run_persistent():
                 _transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent[persistent_grid](

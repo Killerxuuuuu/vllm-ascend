@@ -28,10 +28,15 @@ L0_QUAD_CASE = "v2_macro_l0_quad"
 W_LOOKAHEAD_CASE = "v2_macro_w_lookahead"
 L0_AB_CASES = ("composition", "native_prepacked", TILE_MAJOR_CASE, L0_PAIR_CASE)
 RAW_CASES = ("P0", "P1", "PK", "PA", "PAK", "PWK256", "PWK512", "PWK512R", "PWK512R2", "PWK512F")
+R_SWEEP_TOKENS = 8192
+R_SWEEP = (
+    "WKN512R-on", "WKN512RU2-on", "WKN512RU4-on", "WKN512RU8-on",
+    "WKN512RS-on", "WKN512RSU2-on", "WKN512RSU4-on", "WKN512RSU8-on",
+)
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
     "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
-    "WKN512R-on", "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
+    *R_SWEEP, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
 )
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
@@ -54,7 +59,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quant-model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory, never overwrite an existing run")
-    parser.add_argument("--tokens", type=int, nargs="+", default=[1024, 8192])
+    parser.add_argument("--tokens", type=int, nargs="+", help="Default: 1024 8192; RS and --r-sweep: 8192 only")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--device", default="npu:0")
     parser.add_argument("--layer", type=int, default=0)
@@ -73,6 +78,10 @@ def parse_args(argv=None):
     parser.add_argument("--timing-mode", choices=["eager", "graph", "both"], default="both")
     parser.add_argument("--timeout", type=int, default=900, help="Timeout per fresh T/seed process, seconds")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--r-sweep", action="store_true",
+        help="Compare WKN512R with K unroll 2/4/8, fixed-shape RS and combinations at T=8192.",
+    )
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
         help="A/B/I + probe. P* raw INT32. Wide 512: R persistent, R2 paired, F prefetch, V delayed store, FV both.",
@@ -121,6 +130,10 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.r_sweep:
+        if args.structure_cases or args.profile_targets or args.worker:
+            parser.error("--r-sweep replaces --structure-cases and --profile-targets in the parent")
+        args.structure_cases = list(R_SWEEP)
     if args.profile_targets:
         if not args.profile_metric or args.structure_cases:
             parser.error("--profile-targets requires --profile-metric and replaces --structure-cases")
@@ -129,6 +142,12 @@ def parse_args(argv=None):
         # A profiler stop can hang on the second capture in the same process.
         # Each T/seed gets independent B and I controls, not one pair per probe.
         args.structure_cases = [*PROFILE_CONTROLS, *args.structure_cases]
+    if any(case.startswith("WKN512RS") for case in args.structure_cases or ()):
+        if args.tokens and set(args.tokens) != {R_SWEEP_TOKENS}:
+            parser.error("WKN512RS variants require --tokens 8192")
+        args.tokens = [R_SWEEP_TOKENS]
+    elif args.tokens is None:
+        args.tokens = [1024, 8192]
     if args.structure_cases:
         if args.worker and len(args.structure_cases) != 1:
             parser.error("Each worker must have exactly one structure case")
@@ -484,10 +503,12 @@ def worker(args):
                         schedule = wide_schedule(variant, tiles_per_group)
                         if schedule:
                             programs = schedule["PROGRAMS"]
-                            pairs = tiles_per_group // (2 * programs) if schedule["PAIR"] else 0
+                            pairs = tiles_per_group // (2 * programs) if schedule.get("PAIR") else 0
                             layout_metadata.update(
                                 persistent_schedule=schedule,
                                 logical_grid=[programs, groups],
+                                full_waves=tiles_per_group // programs,
+                                tail_tiles=tiles_per_group % programs,
                                 pairs_per_program=pairs,
                                 unpaired_tiles_per_group=tiles_per_group - 2 * programs * pairs,
                             )
@@ -770,6 +791,8 @@ def layout_comparisons(report):
                 "dtype": report["layout_abcd"]["probe_dtype"], "A_ms": a, "B_ms": b, "I_ms": i,
                 "probe_ms": duration, "I_over_probe": None if raw else i / duration,
                 "A_over_probe": None if raw else a / duration,
+                "probe_over_B": None if raw else duration / b,
+                "probe_minus_B_us": None if raw else (duration - b) * 1000,
             }
             continue
         if L0_PAIR_CASE in ms:

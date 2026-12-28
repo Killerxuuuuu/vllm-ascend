@@ -565,3 +565,27 @@ python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timi
 计时前执行严格精度和改输入回放检查。初次验证可加 `--check-only`，另选输出目录。
 用 `--profile-targets` 采集独立候选；若 Block Num 和流水绝对时间为零，
 不要用逻辑 grid 推算实际核数或用零值判断没有执行。
+
+## WKN512R 的 K 展开与固定形状对照
+
+`--r-sweep` 只用于单算子实验，不改变服务。每个候选和 seed 独立启动 worker，
+同进程复测 A（拼接）、B（预打包原生）和 I，校验精度与改输入回放后再计时。
+所有候选都保留原版 R 的 NK 权重布局、128×256×512 分块、24 个 program 和两级流水。
+
+- `WKN512R-on` 是未修改的基线。`WKN512RU2-on`、`RU4`、`RU8` 每次展开 2、4、8 个
+  连续 K 面板，仍按原顺序累加。单独使用 RU 时，K 必须是展开组宽度（512 × 展开倍数）的整数倍。
+- `WKN512RS-on` 仅接受 [T,G,K,N]=[8192,1,4096,1024]。每个 program 的 N 列块不变，
+  组内复用权重面板地址和权重 scale，提前读取每块的激活 scale，无掩码写回。先处理 10 个完整轮次，
+  再由前 16 个 program 各处理一个尾块。`RSU2`、`RSU4`、`RSU8` 在此基础上展开 K。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-RU.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --r-sweep --device npu:0 --tokens 8192 --seeds 0 1 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+cat "$RUN/timing/layout_comparison.csv"
+```
+
+比较同一 seed 的 `probe_ms` 与原版 R；`A_over_probe > 1` 表示快于拼接，
+`probe_minus_B_us` 为相对 B 多用的微秒数（负值表示更快）。如需只测部分候选，
+用 `--structure-cases WKN512R-on WKN512RSU2-on` 替换 `--r-sweep`。

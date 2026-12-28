@@ -2,6 +2,7 @@
 """Native/V2 diagnostic contract, no torch or A3 required."""
 
 import csv
+import json
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -245,6 +246,26 @@ def test_bindoff_only_rewrites_macro_worker_invocations(tmp_path, monkeypatch):
     assert report["macro_bindoff_compiles"] == seen[1:]
 
 
+def test_r_sweep_expands_to_isolated_workers(tmp_path, capsys):
+    common = ["--output", str(tmp_path / "out"), "--quant-model", ".", "--timing-mode", "graph"]
+    runner.main([*common, "--r-sweep", "--dry-run"])
+    commands = json.loads(capsys.readouterr().out)["commands"]
+    workers = [runner.parse_args(command[3:]) for command in commands]
+    assert len(workers) == 16
+    assert [(w.structure_cases, w.seeds) for w in workers] == [
+        ([name], [seed]) for name in runner.R_SWEEP for seed in (0, 1)
+    ]
+    assert all(w.tokens == [8192] and w.macro_bind_off and w.timing_mode == "graph" for w in workers)
+    assert runner.parse_args(common).tokens == [1024, 8192]
+    for options in (
+        ["--r-sweep", "--tokens", "7680"],
+        ["--r-sweep", "--structure-cases", "K"],
+        ["--profile-targets", "WKN512RSU4-on", "--profile-metric", "MemoryAccess", "--tokens", "8448"],
+    ):
+        with pytest.raises(SystemExit):
+            runner.parse_args([*common, *options])
+
+
 @pytest.mark.parametrize("case", runner.STRUCTURE_CASES)
 def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, case):
     args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "P1", "N-on"])
@@ -274,6 +295,8 @@ def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, 
               "layout_abcd": {"target": case, "probe": case, "probe_dtype": "int32" if raw else "bfloat16"}}
     row, = runner.layout_comparisons(report)
     assert row["I_over_probe"] == (None if raw else 2)
+    assert row["probe_over_B"] == (None if raw else 1.5)
+    assert row["probe_minus_B_us"] == (None if raw else 1000)
     assert list(runner.timing_rows(report))[-1]["speedup_vs_composition"] == (None if raw else 4 / 3)
 
 
