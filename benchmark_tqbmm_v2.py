@@ -34,10 +34,11 @@ R_SWEEP = (
     "WKN512RS-on", "WKN512RSU2-on", "WKN512RSU4-on", "WKN512RSU8-on",
 )
 R_SUPPLY_CASES = ("WKN512RW-on", "WKN512RWL-on", "WKN512RA-on", "WKN512RAW-on", "WKN512RA512-on")
+R_LOOKAHEAD_CASES = ("WKN512RWL-MBoff-on", "WKN512RWL2-on", "WKN512RWL2-MBoff-on")
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
     "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
-    *R_SWEEP, *R_SUPPLY_CASES, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
+    *R_SWEEP, *R_SUPPLY_CASES, *R_LOOKAHEAD_CASES, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
 )
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
@@ -88,6 +89,10 @@ def parse_args(argv=None):
         "--r-supply", action="store_true",
         help="Compare R with RW/RWL (W first/lookahead) and RA/RAW/RA512 (asymmetric X/W panels).",
     )
+    sweeps.add_argument(
+        "--r-lookahead", action="store_true",
+        help="Compare R, RWL without automatic multi-buffering, and pair-local RWL2 with and without it.",
+    )
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
         help="A/B/I + probe. P* raw INT32. Wide 512: R persistent, R2 paired, F prefetch, V delayed store, FV both.",
@@ -136,10 +141,14 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.r_sweep or args.r_supply:
+    if args.r_sweep or args.r_supply or args.r_lookahead:
         if args.structure_cases or args.profile_targets or args.worker:
             parser.error("R sweeps replace --structure-cases and --profile-targets in the parent")
-        args.structure_cases = list(R_SWEEP) if args.r_sweep else ["WKN512R-on", *R_SUPPLY_CASES]
+        if args.r_sweep:
+            args.structure_cases = list(R_SWEEP)
+        else:
+            cases = R_LOOKAHEAD_CASES if args.r_lookahead else R_SUPPLY_CASES
+            args.structure_cases = ["WKN512R-on", *cases]
         if args.tokens is None:
             args.tokens = [R_SWEEP_TOKENS]
     if args.profile_targets:
@@ -885,7 +894,7 @@ def layout_comparisons(report):
 
 
 def bindoff_worker(args):
-    """Keep I bind-off; opt in to auto-binding only for explicit -on probes."""
+    """Keep I bind-off. MBoff changes only the supply probe, not the controls."""
     original = subprocess.run
     calls = []
     seen = set()
@@ -905,6 +914,15 @@ def bindoff_worker(args):
                 if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe in RAW_CASES):
                     raise RuntimeError("Missing macro sub-block compiler flag")
                 cmd = [prefix + str(enabled) if str(s).startswith(prefix) else s for s in cmd]
+                if is_probe and probe in R_LOOKAHEAD_CASES:
+                    if "_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply" not in source:
+                        raise RuntimeError("Expected R lookahead supply kernel")
+                    mb_prefix = "--enable-auto-multi-buffer="
+                    indices = [i for i, value in enumerate(cmd) if str(value).startswith(mb_prefix)]
+                    if len(indices) != 1:
+                        raise RuntimeError("Expected exactly one auto-multi-buffer compiler flag")
+                    cmd[indices[0]] = mb_prefix + str("-MBoff-" not in probe)
+                    print(f"[macro JIT] {probe}: {cmd[indices[0]]}", flush=True)
                 calls.append([str(s) for s in cmd])
                 flag = next((s for s in cmd if str(s).startswith(prefix)), "no sub-block flag")
                 print(f"[macro JIT] {kind}: {flag}", flush=True)
@@ -996,7 +1014,7 @@ def main(argv=None):
             write_json(args.output / "results.json", payload)
             if args.profile_metric and args.structure_cases:
                 write_summary(args.output / "profile_summary.csv", payload["reports"], structure_profile_rows)
-            elif args.r_supply and not args.check_only:
+            elif (args.r_supply or args.r_lookahead) and not args.check_only:
                 # Keep the completed R controls even if a later compilation hangs.
                 write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)
         if not args.profile_metric:

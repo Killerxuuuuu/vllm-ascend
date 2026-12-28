@@ -26,6 +26,10 @@ def host(monkeypatch):
 
 class V2Language(Language):
     @staticmethod
+    def static_assert(condition):
+        assert condition
+
+    @staticmethod
     def cdiv(x, y):
         # Match tl.cdiv's tensor return, not Python integer division. A plain
         # int result here previously hid the device static_range compile bug.
@@ -212,13 +216,18 @@ def test_rs_full_shape_grid_and_weight_panel_addresses():
 
 @pytest.mark.parametrize("mode,ak,bk,lookahead", [
     ("RW", 512, 512, False), ("RWL", 512, 512, True), ("RA", 1024, 256, False),
-    ("RAW", 1024, 256, True), ("RA512", 1024, 512, False),
+    ("RAW", 1024, 256, True), ("RA512", 1024, 512, False), ("RWL2", 512, 512, False),
 ])
 @pytest.mark.parametrize("shape,programs", [((128, 1, 4096, 256), 1), ((129, 2, 2048, 259), 3)])
 def test_r_supply_exact_panel_traffic_and_order(mode, ak, bk, lookahead, shape, programs):
     _check_macro_kernel(
         shape, bk, False, True, probe=f"WKN512{mode}", programs=programs, supply=(ak, lookahead)
     )
+
+
+@pytest.mark.parametrize("k", (1024, 3072, 5120))
+def test_rwl2_whole_pairs(k):
+    _check_macro_kernel((13, 1, k, 19), 512, False, True, probe="WKN512RWL2", programs=1, supply=(512, False))
 
 
 def _check_macro_kernel(
@@ -327,13 +336,18 @@ def _check_macro_kernel(
             if supply:
                 events.clear()
                 ak, lookahead = supply
+                pair = probe == "WKN512RWL2"
                 kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply"](
-                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk, programs, ak, lookahead,
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk, programs, ak, lookahead, pair,
                 )
                 # Independent per-dot oracle: no duplicate W at a new X panel,
                 # no read beyond the final panel, no state shared across tiles.
                 order = [("w", 0)] if lookahead else []
                 for j in range(k // bk):
+                    if pair:
+                        if j % 2 == 0:
+                            order += [("w", j), ("x", j), ("w", j + 1), "dot", ("x", j + 1), "dot"]
+                        continue
                     if not lookahead and ak == bk:
                         order.append(("w", j))
                     if j * bk % ak == 0:
@@ -850,7 +864,7 @@ def test_wide_binding_reuses_panels_and_checks_grid(host, monkeypatch, probe):
     ("WKN", "R"), ("WKN", "R2"), ("WKN", "F"), ("WKN", "V"), ("WKN", "FV"),
     ("WKN", "RU2"), ("WKN", "RU4"), ("WKN", "RU8"), ("WKN", "RS"),
     ("WKN", "RSU2"), ("WKN", "RSU4"), ("WKN", "RSU8"),
-    ("WKN", "RW"), ("WKN", "RWL"), ("WKN", "RA"), ("WKN", "RAW"), ("WKN", "RA512"),
+    ("WKN", "RW"), ("WKN", "RWL"), ("WKN", "RWL2"), ("WKN", "RA"), ("WKN", "RAW"), ("WKN", "RA512"),
 ])
 def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, prefix, mode):
     module, backend = v2_host(host)
@@ -888,7 +902,7 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
             assert variant in module.WIDE_R_SUPPLY
             assert options == dict(
                 BM=128, BN=256, BK=bk, PROGRAMS=24, AK=1024 if mode.startswith("RA") else 512,
-                LOOKAHEAD=mode in ("RWL", "RAW"), num_stages=2,
+                LOOKAHEAD=mode in ("RWL", "RAW"), PAIR_LOOKAHEAD=mode == "RWL2", num_stages=2,
             )
             continue
         if mode.startswith(("RS", "RU")):
@@ -913,6 +927,7 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     (8192, 1, 3072, 1024, "WKN512RU4"),
     (8192, 1, 2048, 1024, "WKN512RU8"),
     (8192, 1, 5120, 1024, "WKN512RWL"),
+    (8192, 1, 1536, 1024, "WKN512RWL2"),
     (8192, 1, 8192, 1024, "WKN512RAW"),
     (8192, 1, 1536, 1024, "WKN512RA512"),
 ])

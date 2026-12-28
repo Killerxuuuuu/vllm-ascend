@@ -277,9 +277,33 @@ def test_supply_sweep_isolated_workers_and_profile_targets(tmp_path, capsys):
     assert all(w.worker and w.macro_bind_off and w.l0_panel_ab for w in workers)
     profile = runner.parse_args([*args, "--tokens", "7680", "8192", "--profile-metric", "PipeUtilization"])
     assert profile.structure_cases == ["B", "I", *cases] and profile.tokens == [7680, 8192]
-    for extra in (["--r-sweep"], ["--structure-cases", "K"], ["--profile-targets", "B"]):
+    for extra in (["--r-sweep"], ["--r-lookahead"], ["--structure-cases", "K"], ["--profile-targets", "B"]):
         with pytest.raises(SystemExit):
             runner.parse_args([*args, *extra])
+
+
+def test_r_lookahead_sweep(tmp_path, capsys):
+    runner.main(["--output", str(tmp_path), "--quant-model", ".", "--r-lookahead", "--dry-run"])
+    workers = [runner.parse_args(c[3:]) for c in json.loads(capsys.readouterr().out)["commands"]]
+    cases = ("WKN512R-on", "WKN512RWL-MBoff-on", "WKN512RWL2-on", "WKN512RWL2-MBoff-on")
+    assert [(w.structure_cases, w.tokens, w.seeds) for w in workers] == [
+        ([name], [8192], [seed]) for name in cases for seed in (0, 1)
+    ]
+    assert all(w.worker and w.num_stages == 2 for w in workers)
+
+
+@pytest.mark.parametrize("flags", [[], ["--enable-auto-multi-buffer=True"] * 2])
+def test_r_lookahead_requires_unambiguous_compiler_flag(tmp_path, monkeypatch, flags):
+    args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "WKN512RWL-MBoff-on"])
+    ir = tmp_path / "kernel.mlir"
+    ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply", encoding="utf-8")
+
+    def fake_worker(args):
+        runner.subprocess.run(["bishengir-compile", str(ir), *flags, "--enable-auto-bind-sub-block=True"])
+
+    monkeypatch.setattr(runner, "worker", fake_worker)
+    with pytest.raises(RuntimeError, match="exactly one auto-multi-buffer"):
+        runner.bindoff_worker(args)
 
 
 @pytest.mark.parametrize("ak,bk", [(512, 512), (1024, 256), (1024, 512)])
@@ -318,17 +342,23 @@ def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, 
     args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "P1", "N-on"])
     worker = runner.parse_args(runner.worker_command(args, 8192, 0, case)[3:])
     assert worker.structure_cases == [case] and worker.macro_bind_off and worker.l0_panel_ab
-    monkeypatch.setattr(runner.subprocess, "run", lambda cmd: None)
+    actual = []
+    monkeypatch.setattr(runner.subprocess, "run", actual.append)
 
     def fake_worker(args):
-        for suffix in ([""] if case == "P0" else ["", "_probe"]):
+        probe_suffix = "_probe_r_supply" if case in runner.R_LOOKAHEAD_CASES else "_probe"
+        for suffix in ([""] if case == "P0" else ["", probe_suffix]):
             ir = tmp_path / "kernel.mlir"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
-            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
+            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-multi-buffer=True",
+                                   "--enable-auto-bind-sub-block=True"])
         return {}
 
     monkeypatch.setattr(runner, "worker", fake_worker)
     calls = runner.bindoff_worker(worker)["structure_compiles"]
+    assert calls == actual
+    assert calls[0][-2] == "--enable-auto-multi-buffer=True"
+    assert calls[-1][-2] == f"--enable-auto-multi-buffer={'-MBoff-' not in case}"
     assert calls[0][-1].endswith("=False")
     assert calls[-1][-1].endswith("=True") == case.endswith("-on")
     raw = case in runner.RAW_CASES
@@ -410,12 +440,13 @@ def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, targ
             suffix = "" if target == "I" else "_probe"
             if target in ("PA", "PAK", "AN-on", "AKN-on"):
                 suffix += "_asymmetric"
-            elif target in runner.R_SUPPLY_CASES:
+            elif target in (*runner.R_SUPPLY_CASES, *runner.R_LOOKAHEAD_CASES):
                 suffix += "_r_supply"
             elif target.startswith(("PWK512", "WKN512")) and target not in ("PWK512", "WKN512-on"):
                 suffix += "_persistent"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
-            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
+            runner.subprocess.run(["bishengir-compile", str(ir), "--enable-auto-multi-buffer=True",
+                                   "--enable-auto-bind-sub-block=True"])
         return {}
 
     monkeypatch.setattr(runner, "worker", fake_worker)

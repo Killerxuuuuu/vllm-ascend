@@ -173,7 +173,7 @@ def failure_kind(output):
     lowered = output.lower()
     if any(marker in lowered for marker in DEVICE_FAILURE_MARKERS):
         return "device_error"
-    if any(marker in lowered for marker in ("ub overflow", "ub buffer", "ub out of", "out of memory")):
+    if any(marker in lowered for marker in ("cbuf overflow", "ub overflow", "ub buffer", "ub out of", "out of memory")):
         return "resource_error"
     if "assertionerror" in lowered or "tensor-likes are not close" in lowered:
         return "correctness_error"

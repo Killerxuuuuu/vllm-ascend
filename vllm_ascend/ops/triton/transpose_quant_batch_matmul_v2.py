@@ -26,7 +26,7 @@ L0_QUAD_PANEL_K = 1024
 # Opt-in probes only: 128 KiB per INT32 accumulator.
 WIDE_MN = (128, 256)
 WIDE_PROGRAMS = 24
-WIDE_R_SUPPLY = ("WKN512RW", "WKN512RWL", "WKN512RA", "WKN512RAW", "WKN512RA512")
+WIDE_R_SUPPLY = ("WKN512RW", "WKN512RWL", "WKN512RWL2", "WKN512RA", "WKN512RAW", "WKN512RA512")
 MAX_SUPPLY_LOOKAHEAD_K = 4096  # At most 16 statically scheduled NK weight panels.
 WIDE_R_EXPERIMENTS = (
     "WKN512RU2", "WKN512RU4", "WKN512RU8",
@@ -58,6 +58,7 @@ def wide_schedule(variant, tiles_per_group):
             PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
             AK=ASYM_A_K if variant.startswith("WKN512RA") else wide_dot_tile(variant)[2],
             LOOKAHEAD=variant in ("WKN512RWL", "WKN512RAW"),
+            PAIR_LOOKAHEAD=variant == "WKN512RWL2",
         )
     if variant in WIDE_R_EXPERIMENTS:
         return dict(
@@ -695,7 +696,7 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply(
     SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
     SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-    PROGRAMS: tl.constexpr, AK: tl.constexpr, LOOKAHEAD: tl.constexpr,
+    PROGRAMS: tl.constexpr, AK: tl.constexpr, LOOKAHEAD: tl.constexpr, PAIR_LOOKAHEAD: tl.constexpr,
 ):
     pid = tl.program_id(0)
     group = tl.program_id(1).to(tl.int64)
@@ -712,7 +713,19 @@ def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply(
         a0 = tl.make_block_ptr(x, (T, K), (SXT, SXK), (tile // nt * BM, 0), (BM, AK), (1, 0))
         b0 = tl.make_block_ptr(panel, (K // BK * BN, BK), (BK, 1), (0, 0), (BN, BK), (1, 0))
         acc = tl.zeros((BM, BN), dtype=tl.int32)
-        if LOOKAHEAD:
+        if PAIR_LOOKAHEAD:
+            # RWL2: only the accumulator crosses the loop backedge. Issue W1
+            # before dot0, then consume W1 before starting the next pair.
+            tl.static_assert(AK == BK)
+            tl.static_assert(K % (2 * BK) == 0)
+            for base in range(0, K // BK, 2):
+                w_first = tl.load(tl.advance(b0, (base * BN, 0)))
+                x_first = _v2_supply_x(a0, base, T, BM, AK)
+                w_second = tl.load(tl.advance(b0, ((base + 1) * BN, 0)))
+                acc = _v2_supply_dot(x_first, w_first, acc, 0, BM, AK, BK)
+                x_second = _v2_supply_x(a0, base + 1, T, BM, AK)
+                acc = _v2_supply_dot(x_second, w_second, acc, 0, BM, AK, BK)
+        elif LOOKAHEAD:
             # As in J, never carry a CBUF tensor through a dynamic loop backedge.
             # Prime once per output tile, including across X panel boundaries,
             # and consume the last W without issuing an out-of-range load.

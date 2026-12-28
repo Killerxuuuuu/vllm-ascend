@@ -622,3 +622,32 @@ cat "$RUN/timing/layout_comparison.csv"
 再比较 `probe_minus_B_us`。只复测部分候选时，用 `--structure-cases` 后接表中的完整名称
 替换 `--r-supply`。单独采集 PMU 时可改用 `--profile-targets B WKN512R-on WKN512RA-on`
 及 `--profile-metric PipeUtilization`，选择新的输出目录。
+
+## RWL 的 L1 容量对照
+
+在 Ascend910_9382 上，原版 RWL 的一次编译报告 CBUF 需求为 640 KiB，超过 512 KiB。
+`--r-lookahead` 保留 R 基线，不重复运行已知溢出的全展开、自动多缓冲开启组合。
+以下候选均使用 128×256×512、NK 权重、`num_stages=2` 和自动子块绑定。
+
+| 候选 | W 请求顺序 | BiSheng 自动多缓冲 |
+| --- | --- | --- |
+| WKN512R-on | 原版 R | 保持默认 |
+| WKN512RWL-MBoff-on | 原版 RWL，全展开、跨组预读 | 关 |
+| WKN512RWL2-on | 两块一组，组内预读 | 开 |
+| WKN512RWL2-MBoff-on | 两块一组，组内预读 | 关 |
+
+RWL2 每组按 W0、X0、W1、dot0、X1、dot1 顺序提交，组间只传递 INT32 累加结果。
+当 K=4096 时每个输出块仍读取 8 块 X、8 块 W。实际 L1 分配和发射顺序由编译器决定。
+`MBoff` 只改当前 worker 中供数实验内核的编译参数，结尾 `-on` 仍指自动子块绑定。
+检查 `results.json` 中的 `structure_compiles` 或失败 worker 日志中的 `[macro JIT]`。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-R-lookahead.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --r-lookahead --device npu:0 --tokens 8192 --seeds 0 1 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+cat "$RUN/timing/layout_comparison.csv"
+```
+
+同一 seed 下比较两个 MBoff 候选以观察分组的影响，再比较两个 RWL2 候选以观察自动多缓冲的影响。
+以同轮 R 的 `probe_ms` 为性能基准。若要复现旧版溢出，单独运行 `--structure-cases WKN512RWL-on`。

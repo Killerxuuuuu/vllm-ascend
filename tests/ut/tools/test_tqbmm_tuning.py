@@ -21,6 +21,7 @@ from tools.dsv4_a3_wo.tune_tqbmm import (
     best_configuration,
     candidates,
     extract_report,
+    failure_kind,
     main,
     rankings,
     run_worker,
@@ -31,6 +32,11 @@ from tools.dsv4_a3_wo.tune_tqbmm import (
 
 BENCHMARK_PATH = Path(__file__).resolve().parents[3] / "tools/dsv4_a3_wo/benchmark_tqbmm.py"
 REPO_ROOT = BENCHMARK_PATH.parents[2]
+
+
+def test_bisheng_l1_overflow_is_a_resource_failure():
+    message = "error: cbuf overflow, requires 5242880 bits while 4194304 bits available!"
+    assert failure_kind(message) == "resource_error"
 
 
 def search_args(**overrides):
