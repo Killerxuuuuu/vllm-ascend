@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only orchestrator tests, no NPU/vLLM imports; use --noconftest."""
 
+import csv
 import io
 import json
 from pathlib import Path
@@ -74,7 +75,8 @@ def fake_runner(monkeypatch, plan, bad=False):
         calls.append(command)
         output = Path(command[command.index("--result-dir") + 1]) / command[command.index("--result-filename") + 1]
         count = int(command[command.index("--num-prompts") + 1])
-        result = good_result(plan, count)
+        length = int(command[command.index("--random-input-len") + 1])
+        result = good_result({"workload": {**plan["workload"], "input_len": length}}, count)
         if bad and "warmup" not in output.name:
             result["total_output_tokens"] -= 1
         comparison.write_json(output, result)
@@ -190,8 +192,10 @@ def test_complete_run_warmups_rotation_and_manifest(tmp_path, monkeypatch):
         comparison.run_bench(args, plan)
 
 
-@pytest.mark.parametrize(("tokens", "text"), [(8192, "4"), (8192, " "), (8191, "4")])
-def test_r_smoke_checks_token_count_and_content(monkeypatch, tokens, text):
+@pytest.mark.parametrize(
+    ("length", "tokens", "text"), [(8192, 8192, "4"), (8192, 8192, " "), (65536, 8192, "4"), (262144, 262144, "4")]
+)
+def test_r_smoke_checks_token_count_and_content(monkeypatch, length, tokens, text):
     opener = Mock()
     monkeypatch.setattr(comparison.urllib.request, "build_opener", lambda *args: opener)
     replies = [
@@ -203,8 +207,8 @@ def test_r_smoke_checks_token_count_and_content(monkeypatch, tokens, text):
     for stream in streams:
         stream.status = 200
     opener.open.side_effect = streams
-    plan = {"base_url": "http://127.0.0.1:8000", "model_name": "dsv4-int8"}
-    if tokens == 8192 and text.strip():
+    plan = {"base_url": "http://127.0.0.1:8000", "model_name": "dsv4-int8", "workload": {"input_len": length}}
+    if tokens == length and text.strip():
         assert comparison.prefill_smoke(plan)["text"] == text
     else:
         with pytest.raises(ValueError, match="nonempty completion"):
@@ -212,7 +216,94 @@ def test_r_smoke_checks_token_count_and_content(monkeypatch, tokens, text):
     request = opener.open.call_args.args[0]
     assert request.full_url.endswith("/v1/completions")
     prompt = json.loads(request.data)["prompt"]
-    assert len(prompt) == 8192 and prompt[-2:] == [4, 5]
+    assert len(prompt) == length and prompt[-2:] == [4, 5]
+
+
+def test_long_prefill_sweep_uses_one_server_per_variant(tmp_path, monkeypatch):
+    lengths = [65536, 131072, 262144]
+    study, plan = make_study(
+        tmp_path,
+        monkeypatch,
+        [
+            "--candidate",
+            "wkn512r",
+            "--max-model-len",
+            "262160",
+            "--output-len",
+            "16",
+            "--input-lens",
+            *map(str, lengths),
+        ],
+    )
+    assert plan["kernel_config"]["shape"][0] == 8192
+    assert plan["server_args"][plan["server_args"].index("--max-num-batched-tokens") + 1] == "8192"
+    assert comparison.load_plan(study) == plan
+    for name, variant in (("a1", "composition"), ("r1", "wkn512r")):
+        folder = prepare_session(study, plan, variant, name)
+        calls = fake_runner(monkeypatch, plan)
+        monkeypatch.setattr(comparison, "process_environment", Mock(return_value=comparison.child_env(variant)))
+        smoke = Mock(return_value={"text": "4"})
+        monkeypatch.setattr(comparison, "prefill_smoke", smoke)
+        monkeypatch.setattr(comparison, "count_r_hits", Mock(return_value=int(name == "r1")))
+        comparison.run_bench(SimpleNamespace(study=study, session=name, timeout=5), plan)
+        assert [call.args[0]["workload"]["input_len"] for call in smoke.call_args_list] == lengths
+        assert [int(cmd[cmd.index("--random-input-len") + 1]) for cmd in calls] == [
+            length for length in lengths for _ in range(8)
+        ]
+        for length in lengths:
+            result = comparison.read_json(folder / f"input-{length}" / "validated.json")
+            assert result["input_len"] == length and len(result["records"]) == 4
+    args = SimpleNamespace(study=study, sessions=["a1", "r1"])
+    comparison.compare(args, plan)
+    with (study / "comparison-a1-r1.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(int(row["input_len"]), int(row["C"]), row["session"]) for row in rows] == [
+        (n, c, s) for n in lengths for c in (1, 8) for s in args.sessions
+    ]
+    args.input_len = lengths[0]
+    comparison.compare(args, plan)
+    assert (study / "comparison-a1-r1-input-65536.csv").is_file()
+    args.input_len = 8192
+    with pytest.raises(ValueError, match="not in the frozen plan"):
+        comparison.compare(args, plan)
+    assert comparison.load_plan(study) == plan
+
+
+def test_failed_longest_case_preserves_shorter_comparisons(tmp_path, monkeypatch):
+    study, plan = make_study(
+        tmp_path,
+        monkeypatch,
+        [
+            "--candidate",
+            "wkn512r",
+            "--input-lens",
+            "65536",
+            "131072",
+            "262144",
+            "--max-model-len",
+            "262272",
+            "--output-len",
+            "16",
+        ],
+    )
+    for session, variant in (("a1", "composition"), ("r1", "wkn512r")):
+        folder = prepare_session(study, plan, variant, session)
+        fake_runner(monkeypatch, plan)
+        monkeypatch.setattr(comparison, "process_environment", Mock(return_value=comparison.child_env(variant)))
+        monkeypatch.setattr(comparison, "prefill_smoke", Mock(side_effect=[{}, {}, TimeoutError("long prefill")]))
+        monkeypatch.setattr(comparison, "count_r_hits", Mock(return_value=int(session == "r1")))
+        with pytest.raises(TimeoutError, match="long prefill"):
+            comparison.run_bench(SimpleNamespace(study=study, session=session, timeout=5), plan)
+        assert (folder / "input-262144/bench/failure.json").is_file()
+        assert not (folder / "input-262144/validated.json").exists()
+    args = SimpleNamespace(study=study, sessions=["a1", "r1"])
+    with pytest.raises(FileNotFoundError):
+        comparison.compare(args, plan)
+    assert not (study / "comparison-a1-r1.csv").exists()
+    for length in (65536, 131072):
+        args.input_len = length
+        comparison.compare(args, plan)
+        assert (study / f"comparison-a1-r1-input-{length}.csv").is_file()
 
 
 @pytest.mark.parametrize("hit", ["startup", "smoke", "measured"])
@@ -347,6 +438,20 @@ def test_fixed_server_args_cannot_be_overridden(tmp_path, monkeypatch, extra):
         ["--capture-sizes", "1", "8"],
         ["--output-len", "1"],
         ["--memory-utilization", "1"],
+        ["--input-lens", "8192", "8192"],
+        ["--candidate", "wkn512r", "--input-lens", "8192", "65535"],
+        ["--candidate", "wkn512r", "--input-len", "65536", "--max-batched-tokens", "65536"],
+        [
+            "--candidate",
+            "wkn512r",
+            "--input-lens",
+            "262144",
+            "65536",
+            "--max-model-len",
+            "262144",
+            "--output-len",
+            "16",
+        ],
     ],
 )
 def test_invalid_init_options(options):

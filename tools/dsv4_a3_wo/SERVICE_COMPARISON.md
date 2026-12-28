@@ -78,6 +78,31 @@ bench compare --study "$STUDY" --sessions a1 r1
 主要比较 TTFT，TPOT 用于检查解码回退。FULL_DECODE_ONLY 不代表 prefill 走了图。
 以下默认示例仍用于旧版 V1。
 
+## 长输入扫描：64K / 128K / 256K
+
+使用新的服务副本和实验目录，避免改变已冻结的代码指纹。每个版本只启动一次，按输入长度顺序执行。
+这里的 K 指 1024 tokens。先检查模型上下文上限和服务启动时报告的 KV cache 容量；
+256K 输入加 16 输出至少需要 262160 tokens。原来的 16384 上限不能复用。
+
+```bash
+bench init --study "$STUDY" --candidate wkn512r --model "$MODEL" \
+  --tp 8 --dp 2 --port 18008 --memory-utilization 0.85 \
+  --max-model-len 262272 --max-batched-tokens 8192 --max-seqs 32 \
+  --input-lens 65536 131072 262144 --output-len 16 --concurrencies 1 2 \
+  --num-prompts 2 --waves 1 --warmup-prompts 2 --repeats 1
+```
+
+上面是快速验证配置，正式复测可恢复 8 个请求、3 轮。按上节依次启动和测试 a1、r1。
+每个长度单独做等长冒烟测试，并检查 R 在冒烟请求和每轮正式压测中的启动标记。
+8192 是每步调度预算，长请求通常经过多个预填充分块，命中标记不代表每个分块都走 R。
+多长度结果在 `sessions/<session>/input-<tokens>/`，汇总 CSV 增加 `input_len` 列。
+若最长请求失败，可以单独比较两边已完成的长度：
+
+```bash
+bench compare --study "$STUDY" --sessions a1 r1 --input-len 65536
+bench compare --study "$STUDY" --sessions a1 r1 --input-len 131072
+```
+
 ## 实验固定项
 
 | 项目 | 默认设置 |

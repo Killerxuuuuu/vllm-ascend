@@ -76,6 +76,7 @@ DEFAULT_TIMEOUT = 7200
 VARIANTS = ("composition", "triton")
 R_VARIANT = "wkn512r"
 R_TOKENS = 8192
+SMOKE_OUTPUT_TOKENS = 16
 R_MARKER = "TQBMM WKN512R launched T=8192 layer=0"
 
 
@@ -272,7 +273,7 @@ def make_plan(args):
         "identity": runtime_identity(model),
         "environment_hashes": selected_env(child_env("composition")),
         "workload": {
-            "input_len": args.input_len,
+            "input_len": args.input_lens[0],
             "output_len": args.output_len,
             "min_prompts": args.num_prompts,
             "waves": args.waves,
@@ -289,8 +290,23 @@ def make_plan(args):
             "Do not compare total device task counts: fusion legitimately changes the number of kernels.",
         ],
     }
+    if len(args.input_lens) > 1:
+        plan["schema_version"] = 2
+        del plan["workload"]["input_len"]
+        plan["workload"]["input_lens"] = args.input_lens
     plan["plan_sha256"] = digest(plan)
     return plan
+
+
+def case_plans(plan):
+    """Keep the frozen server identity; isolate each prompt length's measurements."""
+    work = plan["workload"].copy()
+    lengths = work.pop("input_lens", None)
+    if lengths is None:
+        yield plan, Path(".")
+        return
+    for length in lengths:
+        yield {**plan, "workload": {**work, "input_len": length}}, Path(f"input-{length}")
 
 
 def load_plan(study):
@@ -496,14 +512,17 @@ def prefill_smoke(plan):
     question = post(
         "/tokenize", prompt="\nQuestion: What is 2 + 2? Answer with one digit.\nAnswer:", add_special_tokens=False
     )["tokens"]
-    remaining = R_TOKENS - len(question)
+    input_len = plan["workload"]["input_len"]
+    remaining = input_len - len(question)
     if not filler or not question or remaining <= 0:
         raise ValueError("Unexpected tokenizer response for prefill smoke")
     prompt = (filler * (remaining // len(filler) + 1))[:remaining] + question
-    reply = post("/v1/completions", prompt=prompt, max_tokens=16, temperature=0, add_special_tokens=False)
+    reply = post(
+        "/v1/completions", prompt=prompt, max_tokens=SMOKE_OUTPUT_TOKENS, temperature=0, add_special_tokens=False
+    )
     text = reply["choices"][0]["text"].strip() if reply.get("choices") else ""
-    if not text or reply["usage"]["prompt_tokens"] != R_TOKENS:
-        raise ValueError(f"Expected {R_TOKENS} prompt tokens and nonempty completion: {reply.get('usage')}")
+    if not text or reply["usage"]["prompt_tokens"] != input_len:
+        raise ValueError(f"Expected {input_len} prompt tokens and nonempty completion: {reply.get('usage')}")
     return {"prompt_sha256": digest(prompt), "text": text, "usage": reply["usage"]}
 
 
@@ -529,11 +548,18 @@ def run_bench(args, plan):
         or manifest["wo_a_switch"] != environment[VARIANT_ENV]
     ):
         raise ValueError("Running server environment does not match the frozen launcher")
-    results = folder / "bench"
-    results.mkdir(exist_ok=False)
-    log_text = (folder / "server.log").read_text(encoding="utf-8", errors="replace")
+    log_path = folder / "server.log"
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
     if not re.search(r"Captur(?:ing|ed).*graphs?", log_text, flags=re.IGNORECASE):
         raise ValueError("No Graph capture evidence in server.log; check startup/config before benchmarking")
+    for case, subdir in case_plans(plan):
+        print(f"[{args.session}] input_len={case['workload']['input_len']}", flush=True)
+        run_case(args, case, manifest, environment, log_path, folder / subdir)
+
+
+def run_case(args, plan, manifest, environment, log_path, folder):
+    results = folder / "bench"
+    results.mkdir(parents=True, exist_ok=False)
     write_json(
         results / "checks.json", {"manifest": manifest, "graph_capture_log_seen": True, "graph_replay_proven": False}
     )
@@ -541,7 +567,6 @@ def run_bench(args, plan):
     records = []
     try:
         work = plan["workload"]
-        log_path = folder / "server.log"
         check_r = manifest["variant"] == R_VARIANT
         if plan.get("candidate") == R_VARIANT:
             offset = log_path.stat().st_size
@@ -550,7 +575,7 @@ def run_bench(args, plan):
             write_json(results / "smoke.json", smoke)
             print("Prefill smoke:", smoke, flush=True)
             if check_r and not smoke["r_hits"]:
-                raise ValueError("No WKN512R launch during 8192-token smoke; check wo_a route, padding and TP")
+                raise ValueError(f"No WKN512R launch during {work['input_len']}-token smoke; check Wo_a route and TP")
         for repeat in range(work["repeats"]):
             # Rotate C order across rounds, identically in both variants.
             levels = work["concurrencies"]
@@ -599,6 +624,7 @@ def run_bench(args, plan):
                 "session": args.session,
                 "variant": manifest["variant"],
                 "plan_sha256": plan["plan_sha256"],
+                "input_len": work["input_len"],
                 "records": records,
             },
         )
@@ -609,8 +635,12 @@ def run_bench(args, plan):
         npu_snapshot(results / "npu-after.txt")
 
 
-def compare(args, plan):
-    reports = [read_json(args.study / "sessions" / session / "validated.json") for session in args.sessions]
+def summarize_case(args, plan, subdir):
+    reports = [read_json(args.study / "sessions" / session / subdir / "validated.json") for session in args.sessions]
+    input_len = plan["workload"]["input_len"]
+    legacy_length = input_len if plan["schema_version"] == 1 else None
+    if any(r.get("input_len", legacy_length) != input_len for r in reports):
+        raise ValueError("Validated prompt length does not match the plan")
     if any(report["status"] != "completed" or report["plan_sha256"] != plan["plan_sha256"] for report in reports):
         raise ValueError("Only completed sessions from this exact plan may be compared")
     if {report["variant"] for report in reports} != {"composition", plan.get("candidate", "triton")}:
@@ -645,7 +675,21 @@ def compare(args, plan):
                     before = baseline[metric]["median"]
                     changes[metric] = 100 * (candidate[metric]["median"] / before - 1) if before > 0 else None
                 comparisons.append({"candidate": candidate_name, "baseline": baseline_name, "change_pct": changes})
-        rows.append({"concurrency": concurrency, "sessions": summaries, "comparisons": comparisons})
+        rows.append(
+            {"input_len": input_len, "concurrency": concurrency, "sessions": summaries, "comparisons": comparisons}
+        )
+    return rows
+
+
+def compare(args, plan):
+    rows = []
+    selected = getattr(args, "input_len", None)
+    for case, subdir in case_plans(plan):
+        if selected is None or case["workload"]["input_len"] == selected:
+            rows.extend(summarize_case(args, case, subdir))
+    if not rows:
+        raise ValueError("Requested input length is not in the frozen plan")
+    multi = "input_lens" in plan["workload"]
     report = {
         "plan_sha256": plan["plan_sha256"],
         "sessions": args.sessions,
@@ -653,12 +697,13 @@ def compare(args, plan):
         "interpretation": "Each number is a median/min/max of round metrics; NOT a pooled per-request percentile.",
         "limitations": plan["limitations"],
     }
-    output = args.study / ("comparison-" + "-".join(args.sessions) + ".json")
+    suffix = f"-input-{selected}" if selected is not None else ""
+    output = args.study / ("comparison-" + "-".join(args.sessions) + suffix + ".json")
     write_json(output, report)
     csv_path = output.with_suffix(".csv")
     with csv_path.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["C", "session", "variant", *METRICS])
+        writer.writerow((["input_len"] if multi else []) + ["C", "session", "variant", *METRICS])
         for row in rows:
             for session, summary in row["sessions"].items():
                 values = [
@@ -667,9 +712,9 @@ def compare(args, plan):
                     summary["variant"],
                     *[summary[name]["median"] for name in METRICS],
                 ]
-                writer.writerow(values)
+                writer.writerow(([row["input_len"]] if multi else []) + values)
                 print(
-                    f"C={row['concurrency']:2} {session:16} "
+                    f"input={row['input_len']} C={row['concurrency']:2} {session:16} "
                     f"out={summary['output_throughput']['median']:.2f} tok/s "
                     f"TTFT={summary['mean_ttft_ms']['median']:.2f} ms "
                     f"TPOT={summary['mean_tpot_ms']['median']:.2f} ms"
@@ -697,7 +742,7 @@ def parse_args(argv=None):
     init.add_argument("--waves", type=int, default=4, help="prompts=max(num-prompts,waves*C)")
     init.add_argument("--repeats", type=int, default=3)
     init.add_argument("--warmup-prompts", type=int, default=8, help="Warmup=max(this,2*C), same token lengths")
-    init.add_argument("--input-len", type=int, default=1024)
+    init.add_argument("--input-len", "--input-lens", dest="input_lens", type=int, nargs="+", default=[1024])
     init.add_argument("--output-len", type=int, default=256)
     init.add_argument("--server-extra-json", default="[]", help="Optional fixed --additional-config argument pair")
     for action in ("serve", "run", "compare"):
@@ -705,6 +750,7 @@ def parse_args(argv=None):
         item.add_argument("--study", type=Path, required=True)
         if action == "compare":
             item.add_argument("--sessions", nargs="+", required=True)
+            item.add_argument("--input-len", type=int, help="Compare one completed length from the frozen plan")
         else:
             item.add_argument("--session", required=True)
         if action == "serve":
@@ -717,13 +763,15 @@ def parse_args(argv=None):
     if len(sessions) != len(set(sessions)) or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name) for name in sessions):
         parser.error("Sessions must be unique safe names (letters/numbers/_/-, <=40 chars)")
     if args.action == "init":
+        if len(set(args.input_lens)) != len(args.input_lens):
+            parser.error("Input lengths must be unique")
         if args.candidate == R_VARIANT and (
             args.tp != 8
-            or args.input_len != R_TOKENS
+            or any(length % R_TOKENS for length in args.input_lens)
             or args.max_batched_tokens != R_TOKENS
-            or args.max_model_len < R_TOKENS + 16
+            or args.max_model_len < max(args.input_lens) + SMOKE_OUTPUT_TOKENS
         ):
-            parser.error("wkn512r needs TP8, input-len=max-batched-tokens=8192 and max-model-len >= 8208")
+            parser.error("wkn512r needs TP8, 8192-token chunks, aligned inputs and room for 16 smoke output tokens")
         if (
             min(
                 args.tp,
@@ -735,13 +783,13 @@ def parse_args(argv=None):
                 args.waves,
                 args.repeats,
                 args.warmup_prompts,
-                args.input_len,
+                *args.input_lens,
                 args.output_len,
             )
             <= 0
         ):
             parser.error("All sizes/counts must be positive")
-        if args.output_len < 2 or args.input_len + args.output_len > args.max_model_len:
+        if args.output_len < 2 or max(args.input_lens) + args.output_len > args.max_model_len:
             parser.error("Need output-len >=2 and input+output <= max-model-len")
         if not 0 < args.memory_utilization < 1 or not 1 <= args.port <= 65535:
             parser.error("Invalid memory utilization / port")
