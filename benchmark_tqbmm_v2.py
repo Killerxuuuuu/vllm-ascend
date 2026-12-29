@@ -35,10 +35,12 @@ R_SWEEP = (
 )
 R_SUPPLY_CASES = ("WKN512RW-on", "WKN512RWL-on", "WKN512RA-on", "WKN512RAW-on", "WKN512RA512-on")
 R_LOOKAHEAD_CASES = ("WKN512RWL-MBoff-on", "WKN512RWL2-on", "WKN512RWL2-MBoff-on")
+R_SPLIT_CASES = ("WKN512RN64-on", "WKN512RAN64-on", "WKN512RK64-on", "WKN512RAK64-on")
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
     "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
-    *R_SWEEP, *R_SUPPLY_CASES, *R_LOOKAHEAD_CASES, "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
+    *R_SWEEP, *R_SUPPLY_CASES, *R_LOOKAHEAD_CASES, *R_SPLIT_CASES,
+    "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
 )
 PROFILE_CONTROLS = ("B", "I")
 PROFILE_STACK_SECONDS = 90
@@ -93,6 +95,10 @@ def parse_args(argv=None):
         "--r-lookahead", action="store_true",
         help="Compare R, RWL without automatic multi-buffering, and pair-local RWL2 with and without it.",
     )
+    sweeps.add_argument(
+        "--r-split", action="store_true",
+        help="R and RA512 vs two 64 KiB W loads split along N or K, keeping dot K=512.",
+    )
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
         help="A/B/I + probe. P* raw INT32. Wide 512: R persistent, R2 paired, F prefetch, V delayed store, FV both.",
@@ -141,11 +147,13 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.r_sweep or args.r_supply or args.r_lookahead:
+    if args.r_sweep or args.r_supply or args.r_lookahead or args.r_split:
         if args.structure_cases or args.profile_targets or args.worker:
             parser.error("R sweeps replace --structure-cases and --profile-targets in the parent")
         if args.r_sweep:
             args.structure_cases = list(R_SWEEP)
+        elif args.r_split:
+            args.structure_cases = ["WKN512R-on", "WKN512RA512-on", *R_SPLIT_CASES]
         else:
             cases = R_LOOKAHEAD_CASES if args.r_lookahead else R_SUPPLY_CASES
             args.structure_cases = ["WKN512R-on", *cases]
@@ -400,13 +408,17 @@ def supply_cost(t, g, k, n, tile, schedule):
     """Source panel requests, excluding padding effects on physical transactions."""
     bm, bn, bk = tile
     ak = schedule["AK"]
+    wn, wk = schedule.get("WN", bn), schedule.get("WK", bk)
+    dots_per_step = bn // wn
     cost = tile_cost(t, g, k, n, bm, bn, bk)
     cost.update(
         x_loads_per_tile=k // ak,
-        w_loads_per_tile=k // bk,
+        w_loads_per_tile=(k // wk) * dots_per_step,
         x_panel_bytes=bm * ak,
-        w_panel_bytes=bn * bk,
-        dots_per_x_panel=ak // bk,
+        w_panel_bytes=wn * wk,
+        dots_per_x_panel=(ak // bk) * dots_per_step,
+        logical_dots=cost["logical_dots"] * dots_per_step,
+        source_dot_shape=(bm, wn, bk),
     )
     return cost
 
@@ -537,6 +549,8 @@ def worker(args):
                             if "AK" in schedule:
                                 layout_metadata.update(
                                     a_panel_k=schedule["AK"],
+                                    b_panel_k=schedule.get("WK", tile[2]),
+                                    b_panel_n=schedule.get("WN", tile[1]),
                                     predicted_probe=supply_cost(tokens, groups, inner, columns, tile, schedule),
                                 )
                             programs = schedule["PROGRAMS"]
@@ -1014,7 +1028,7 @@ def main(argv=None):
             write_json(args.output / "results.json", payload)
             if args.profile_metric and args.structure_cases:
                 write_summary(args.output / "profile_summary.csv", payload["reports"], structure_profile_rows)
-            elif (args.r_supply or args.r_lookahead) and not args.check_only:
+            elif (args.r_supply or args.r_lookahead or args.r_split) and not args.check_only:
                 # Keep the completed R controls even if a later compilation hangs.
                 write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)
         if not args.profile_metric:

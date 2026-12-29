@@ -292,6 +292,32 @@ def test_r_lookahead_sweep(tmp_path, capsys):
     assert all(w.worker and w.num_stages == 2 for w in workers)
 
 
+def test_r_split_sweep_and_profile(tmp_path, capsys):
+    args = ["--output", str(tmp_path), "--quant-model", ".", "--r-split", "--timing-mode", "graph"]
+    runner.main([*args, "--dry-run"])
+    workers = [runner.parse_args(c[3:]) for c in json.loads(capsys.readouterr().out)["commands"]]
+    cases = [
+        "WKN512R-on", "WKN512RA512-on", "WKN512RN64-on", "WKN512RAN64-on", "WKN512RK64-on", "WKN512RAK64-on",
+    ]
+    assert [(w.structure_cases, w.tokens, w.seeds) for w in workers] == [
+        ([name], [8192], [seed]) for name in cases for seed in (0, 1)
+    ]
+    assert runner.parse_args([*args, "--profile-metric", "MemoryAccess"]).structure_cases == ["B", "I", *cases]
+    with pytest.raises(SystemExit):
+        runner.parse_args([*args, "--r-lookahead"])
+
+
+@pytest.mark.parametrize("ak", [512, 1024])
+@pytest.mark.parametrize("wn,wk", [(128, 512), (256, 256)])
+def test_r_split_source_cost(ak, wn, wk):
+    cost = runner.supply_cost(8192, 1, 4096, 1024, (128, 256, 512), {"AK": ak, "WN": wn, "WK": wk})
+    assert cost["w_loads_per_tile"] == 16 and cost["w_panel_bytes"] == 64 * 1024
+    assert cost["x_loads_per_tile"] == 4096 // ak
+    assert cost["source_dot_shape"] == (128, wn, 512)
+    assert cost["logical_dots"] == 256 * (16 if wn == 128 else 8)
+    assert cost["input_bytes"] == 384 * 1024**2
+
+
 @pytest.mark.parametrize("flags", [[], ["--enable-auto-multi-buffer=True"] * 2])
 def test_r_lookahead_requires_unambiguous_compiler_flag(tmp_path, monkeypatch, flags):
     args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "WKN512RWL-MBoff-on"])
@@ -442,6 +468,8 @@ def test_isolated_profile_needs_only_its_own_compile(tmp_path, monkeypatch, targ
                 suffix += "_asymmetric"
             elif target in (*runner.R_SUPPLY_CASES, *runner.R_LOOKAHEAD_CASES):
                 suffix += "_r_supply"
+            elif target in runner.R_SPLIT_CASES:
+                suffix += "_r_split"
             elif target.startswith(("PWK512", "WKN512")) and target not in ("PWK512", "WKN512-on"):
                 suffix += "_persistent"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")

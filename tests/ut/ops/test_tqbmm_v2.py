@@ -25,6 +25,15 @@ def host(monkeypatch):
 
 
 class V2Language(Language):
+    int8 = np.int8
+
+    @staticmethod
+    def insert_slice(full, sub, offsets, sizes, strides):
+        assert strides == (1, 1) and sub.shape == sizes
+        result = full.copy()
+        result[tuple(slice(start, start + size) for start, size in zip(offsets, sizes))] = sub
+        return result
+
     @staticmethod
     def static_assert(condition):
         assert condition
@@ -104,7 +113,9 @@ def load_kernel_namespace(language):
             for argument in node.args.args:
                 argument.annotation = None
             nodes.append(node)
-    namespace = {"tl": language, "GROUP_SIZE_M": 4, "extract_slice": language.extract_slice}
+    namespace = {
+        "tl": language, "GROUP_SIZE_M": 4, "extract_slice": language.extract_slice, "insert_slice": language.insert_slice,
+    }
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(SOURCE), "exec"), namespace)
     return namespace
 
@@ -230,14 +241,26 @@ def test_rwl2_whole_pairs(k):
     _check_macro_kernel((13, 1, k, 19), 512, False, True, probe="WKN512RWL2", programs=1, supply=(512, False))
 
 
+@pytest.mark.parametrize("mode,ak,wn,wk", [
+    ("RN64", 512, 128, 512), ("RAN64", 1024, 128, 512),
+    ("RK64", 512, 256, 256), ("RAK64", 1024, 256, 256),
+])
+@pytest.mark.parametrize("shape,programs", [
+    ((128, 1, 4096, 256), 1), ((129, 2, 2048, 259), 3), ((9, 1, 1024, 391), 1),
+])
+def test_r_split_exact_addresses_and_traffic(mode, ak, wn, wk, shape, programs):
+    _check_macro_kernel(shape, 512, False, True, probe=f"WKN512{mode}", programs=programs, split=(ak, wn, wk))
+
+
 def _check_macro_kernel(
-    shape, bk, packed, tile_major, w_lookahead=False, probe=None, programs=None, r_options=None, supply=None
+    shape, bk, packed, tile_major, w_lookahead=False, probe=None, programs=None, r_options=None, supply=None, split=None
 ):
     t, g, k, n = shape
     asymmetric = probe in ("PA", "PAK", "AN", "AKN")
     wide = (probe or "").startswith(("PWK", "WKN"))
     raw = (probe or "").startswith("P")
     bm, bn = 128, 256 if asymmetric or wide else 128
+    ak_split, wn, wk = split or (bk, bn, bk)
     rng = np.random.default_rng(17)
     x_buf = rng.integers(-128, 128, (t, g, k + 2), dtype=np.int8)
     x = x_buf[:, :, 1:-1]
@@ -250,7 +273,7 @@ def _check_macro_kernel(
         # Independent physical layout oracle, including N padding in the last panel.
         w_buf = np.pad(w, ((0, 0), (0, 0), (0, nt * bn - n))).reshape(g, k, nt, bn).swapaxes(1, 2).copy(order="C")
         if wide or probe in ("K", "KN", "PK", "KNG", "KNS", "KNGS", "PAK", "AKN"):
-            w_buf = w_buf.reshape(g, nt, k // bk, bk, bn).swapaxes(-1, -2).copy(order="C")
+            w_buf = w_buf.reshape(g, nt, k // wk, wk, bn).swapaxes(-1, -2).copy(order="C")
     sx = rng.random((t, g), dtype=np.float32)
     sw = rng.random((g, n), dtype=np.float32)
     y = np.full((t, g, n), np.nan, dtype=np.float32)
@@ -280,7 +303,14 @@ def _check_macro_kernel(
                     assert r_options and r_options[1]
                     return super().load(pointer, True, 0)
                 return super().load(pointer, mask, other)
-            if supply:
+            if split:
+                if np.shares_memory(pointer.base.storage, x_buf):
+                    assert pointer.block == (bm, ak_split)
+                    events.append(("x", pointer.offsets[1]))
+                else:
+                    assert pointer.block == (wn, wk) and wn * wk == 64 * 1024
+                    events.append(("w", pointer.offsets[0] // wn))
+            elif supply:
                 if np.shares_memory(pointer.base.storage, x_buf):
                     assert pointer.block == (bm, supply[0])
                     events.append(("x", pointer.offsets[1] // supply[0]))
@@ -301,14 +331,15 @@ def _check_macro_kernel(
         def dot(self, a, b, acc, out_dtype):
             if asymmetric or wide:
                 dot_k = bk if wide else 128
-                assert a.shape == (128, dot_k) and b.shape == (dot_k, 256)
+                assert a.shape == (128, dot_k) and b.shape == (dot_k, wn)
                 events.append("dot")
             return super().dot(a, b, acc, out_dtype=out_dtype)
 
         @staticmethod
         def extract_slice(*args):
-            if supply:
-                assert supply[0] > bk and args[0].shape == (bm, supply[0])
+            if supply or split:
+                ak = ak_split if split else supply[0]
+                assert ak > bk and args[0].shape == (bm, ak)
                 assert args[2] == (bm, bk)
             else:
                 assert not wide, "wide direct dots must not slice the panels or the accumulator"
@@ -333,7 +364,22 @@ def _check_macro_kernel(
     for group in range(g):
         for pid in range(programs or mt * nt):
             kernels = load_kernel_namespace(BlockLanguage(pid, group))
-            if supply:
+            if split:
+                events.clear()
+                kernels["_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_split"](
+                    *pointers, t, g, k, n, *strides[:3], *strides[6:], bm, bn, bk, programs, ak_split, wn, wk,
+                )
+                order = []
+                for j in range(k // bk):
+                    if j * bk % ak_split == 0:
+                        order.append(("x", j * bk))
+                    order.append(("w", 2 * j))
+                    if wn < bn:
+                        order.append("dot")
+                    order.extend([("w", 2 * j + 1), "dot"])
+                order += ["scale", "scale", "store"] * (bn // wn)
+                assert events == order * len(range(pid, mt * nt, programs))
+            elif supply:
                 events.clear()
                 ak, lookahead = supply
                 pair = probe == "WKN512RWL2"
@@ -425,10 +471,11 @@ def _check_macro_kernel(
     np.testing.assert_array_equal(writes, 1)
     if programs:
         assert tile_origins == [
-            (tile // nt * bm * g + group) * n + tile % nt * bn
+            (tile // nt * bm * g + group) * n + tile % nt * bn + col
             for group in range(g)
             for pid in range(programs)
             for tile in range(pid, mt * nt, programs)
+            for col in range(0, bn, wn)
         ]
     if probe in ("KNG", "KNGS"):
         assert tile_origins == [
@@ -865,6 +912,7 @@ def test_wide_binding_reuses_panels_and_checks_grid(host, monkeypatch, probe):
     ("WKN", "RU2"), ("WKN", "RU4"), ("WKN", "RU8"), ("WKN", "RS"),
     ("WKN", "RSU2"), ("WKN", "RSU4"), ("WKN", "RSU8"),
     ("WKN", "RW"), ("WKN", "RWL"), ("WKN", "RWL2"), ("WKN", "RA"), ("WKN", "RAW"), ("WKN", "RA512"),
+    ("WKN", "RN64"), ("WKN", "RAN64"), ("WKN", "RK64"), ("WKN", "RAK64"),
 ])
 def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, prefix, mode):
     module, backend = v2_host(host)
@@ -872,12 +920,13 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent = backend
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe_r_unroll = backend
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply = backend
+    module._transpose_quant_batch_matmul_v2_kernel_macro_probe_r_split = backend
     module._transpose_quant_batch_matmul_v2_kernel_macro_probe = backend
     x, w = backend.tensor((8192, 1, 4096), "i8"), backend.tensor((1, 4096, 1024), "i8")
     sx, sw = backend.tensor((8192, 1), "f32"), backend.tensor((1, 1024), "f32")
     narrow = backend.tensor((1, 8, 4096, 128), "i8")
     wide = backend.tensor((1, 4, 4096, 256), "i8")
-    bk = 256 if mode in ("RA", "RAW") else 512
+    bk = 256 if mode in ("RA", "RAW", "RK64", "RAK64") else 512
     nk = backend.tensor((4 * (4096 // bk), 256, bk), "i8")
     copies = []
     monkeypatch.setattr(module, "_pack_macro_weight", lambda *_: narrow)
@@ -898,6 +947,13 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     assert copies == [narrow, (wide, bk)]
     for grid, args, options in backend.launches:
         assert grid == (24, 1) and args[1] is nk and args[4] is out
+        if mode.endswith("64"):
+            assert variant in module.WIDE_R_SPLIT
+            assert options == dict(
+                BM=128, BN=256, BK=512, PROGRAMS=24, AK=1024 if mode.startswith("RA") else 512,
+                WN=128 if mode.endswith("N64") else 256, WK=bk, num_stages=2,
+            )
+            continue
         if mode.startswith(("RW", "RA")):
             assert variant in module.WIDE_R_SUPPLY
             assert options == dict(
@@ -928,6 +984,8 @@ def test_persistent_wide_binds_once_and_preserves_baseline(host, monkeypatch, pr
     (8192, 1, 2048, 1024, "WKN512RU8"),
     (8192, 1, 5120, 1024, "WKN512RWL"),
     (8192, 1, 1536, 1024, "WKN512RWL2"),
+    (8192, 1, 1536, 1024, "WKN512RAN64"),
+    (8192, 1, 1536, 1024, "WKN512RAK64"),
     (8192, 1, 8192, 1024, "WKN512RAW"),
     (8192, 1, 1536, 1024, "WKN512RA512"),
 ])

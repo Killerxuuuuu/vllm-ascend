@@ -13,7 +13,7 @@ import torch_npu
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.transpose_quant_batch_matmul import PreparedDynamicWoA, PreparedTQBMM
-from vllm_ascend.ops.triton.triton_utils import extract_slice
+from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
 
 MAX_LOGICAL_ACCUMULATOR_BYTES = 64 * 1024
 MAX_PANEL_K = 512
@@ -27,6 +27,7 @@ L0_QUAD_PANEL_K = 1024
 WIDE_MN = (128, 256)
 WIDE_PROGRAMS = 24
 WIDE_R_SUPPLY = ("WKN512RW", "WKN512RWL", "WKN512RWL2", "WKN512RA", "WKN512RAW", "WKN512RA512")
+WIDE_R_SPLIT = ("WKN512RN64", "WKN512RAN64", "WKN512RK64", "WKN512RAK64")
 MAX_SUPPLY_LOOKAHEAD_K = 4096  # At most 16 statically scheduled NK weight panels.
 WIDE_R_EXPERIMENTS = (
     "WKN512RU2", "WKN512RU4", "WKN512RU8",
@@ -43,16 +44,25 @@ ASYM_PROBES = ("PA", "PAK", "AN", "AKN")
 
 
 def wide_dot_tile(variant):
-    """Source dot shape, not necessarily the X panel width."""
+    """Output tile and dot K. N-split probes issue two half-width dots."""
     if variant in ("PWK256", "WKN256", "WKN512RA", "WKN512RAW"):
         return (*WIDE_MN, 256)
-    if variant in ("PWK512", "WKN512", *WIDE_PERSISTENT, *WIDE_R_EXPERIMENTS, *WIDE_R_SUPPLY):
+    if variant in ("PWK512", "WKN512", *WIDE_PERSISTENT, *WIDE_R_EXPERIMENTS, *WIDE_R_SUPPLY, *WIDE_R_SPLIT):
         return (*WIDE_MN, 512)
     return None
 
 
 def wide_schedule(variant, tiles_per_group):
     """Static launch options shared by the binding and the benchmark report."""
+    if variant in WIDE_R_SPLIT:
+        _, bn, bk = wide_dot_tile(variant)
+        split_n = variant.endswith("N64")
+        return dict(
+            PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
+            AK=ASYM_A_K if variant.startswith("WKN512RA") else bk,
+            WN=bn // 2 if split_n else bn,
+            WK=bk if split_n else bk // 2,
+        )
     if variant in WIDE_R_SUPPLY:
         return dict(
             PROGRAMS=min(WIDE_PROGRAMS, tiles_per_group),
@@ -690,6 +700,67 @@ def _v2_supply_dot(a, w, acc, PART: tl.constexpr, BM: tl.constexpr, AK: tl.const
 
 
 @triton.jit
+def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_split(
+    x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
+    T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    SXT: tl.constexpr, SXG: tl.constexpr, SXK: tl.constexpr,
+    SSXT: tl.constexpr, SSXG: tl.constexpr, SSWG: tl.constexpr, SSWN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    PROGRAMS: tl.constexpr, AK: tl.constexpr, WN: tl.constexpr, WK: tl.constexpr,
+):
+    # One persistent tile still covers BN columns. Each BK step reads two
+    # contiguous 64 KiB panels from [K/WK, BN, WK], prepared outside capture.
+    tl.static_assert(2 * WN * WK == BN * BK)
+    tl.static_assert(K % AK == 0)
+    tl.static_assert(AK % BK == 0)
+    pid = tl.program_id(0)
+    group = tl.program_id(1).to(tl.int64)
+    nt: tl.constexpr = (N + BN - 1) // BN
+    tiles: tl.constexpr = ((T + BM - 1) // BM) * nt
+    parts: tl.constexpr = AK // BK
+    x = x_ptr + group * SXG
+    sx = sx_ptr + group * SSXG
+    sw = sw_ptr + group * SSWG
+    y = y_ptr + group * N
+    for offset in range(0, tiles - pid, PROGRAMS):
+        tile = pid + offset
+        panel = w_ptr + (group * nt + tile % nt) * K * BN
+        a0 = tl.make_block_ptr(x, (T, K), (SXT, SXK), (tile // nt * BM, 0), (BM, AK), (1, 0))
+        b0 = tl.make_block_ptr(panel, (K // WK * BN, WK), (WK, 1), (0, 0), (WN, WK), (1, 0))
+        acc = tl.zeros((BM, WN), dtype=tl.int32)
+        if WN < BN:
+            right = tl.zeros((BM, WN), dtype=tl.int32)
+        for step in range(K // AK):
+            a = _v2_supply_x(a0, step, T, BM, AK)
+            for part in tl.static_range(parts):
+                row = (step * parts + part) * (2 * WN)
+                first = tl.load(tl.advance(b0, (row, 0)))
+                if WN < BN:
+                    # Independent column accumulators share the same X slice.
+                    if AK == BK:
+                        lhs = a
+                    else:
+                        lhs = extract_slice(a, (0, part * BK), (BM, BK), (1, 1))
+                    acc = tl.dot(lhs, tl.trans(first), acc, out_dtype=tl.int32)
+                    second = tl.load(tl.advance(b0, (row + WN, 0)))
+                    right = tl.dot(lhs, tl.trans(second), right, out_dtype=tl.int32)
+                else:
+                    # Diagnostic: keep the full dot shape. insert_slice may
+                    # introduce additional copies; this is not a zero-copy view.
+                    second = tl.load(tl.advance(b0, (row + WN, 0)))
+                    w = tl.zeros((BN, BK), dtype=tl.int8)
+                    w = insert_slice(w, first, (0, 0), (BN, WK), (1, 1))
+                    w = insert_slice(w, second, (0, WK), (BN, WK), (1, 1))
+                    acc = _v2_supply_dot(a, w, acc, part, BM, AK, BK)
+        if WN < BN:
+            # Keep the padded tile pitch even when the last right half is empty.
+            _v2_wide_store(sx, sw, y, tile * 2, acc, T, G, N, nt * 2, SSXT, SSWN, BM, WN, False)
+            _v2_wide_store(sx, sw, y, tile * 2 + 1, right, T, G, N, nt * 2, SSXT, SSWN, BM, WN, False)
+        else:
+            _v2_wide_store(sx, sw, y, tile, acc, T, G, N, nt, SSXT, SSWN, BM, BN, False)
+
+
+@triton.jit
 def _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply(
     x_ptr, w_ptr, sx_ptr, sw_ptr, y_ptr,
     T: tl.constexpr, G: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
@@ -1026,7 +1097,7 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
             packed = _widen_macro_panels(packed)
         panel_nk = "K" in variant
         if panel_nk:
-            packed = _pack_nk_panels(packed, bk)
+            packed = _pack_nk_panels(packed, schedule["WK"] if variant in WIDE_R_SPLIT else bk)
         raw = variant.startswith("P")
         if raw:
             output = torch.empty((t, g, n), device=x.device, dtype=torch.int32)
@@ -1041,6 +1112,16 @@ class PreparedMacroTQBMMV2(PreparedTQBMM):
         arguments = (x, packed, sx, sw, output, t, g, k, n, *strides[:3], *strides[6:])
         if schedule:
             persistent_grid = (schedule["PROGRAMS"], g)
+            if variant in WIDE_R_SPLIT:
+
+                def run_split():
+                    _transpose_quant_batch_matmul_v2_kernel_macro_probe_r_split[persistent_grid](
+                        *arguments, BM=bm, BN=bn, BK=bk, num_stages=self._num_stages, **schedule
+                    )
+                    return output
+
+                return run_split
+
             if variant in WIDE_R_SUPPLY:
 
                 def run_supply():

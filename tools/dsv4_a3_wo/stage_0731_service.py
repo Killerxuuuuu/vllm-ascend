@@ -235,10 +235,11 @@ def stage(native, output):
     for suffix in ("", "_v2"):
         path = TRITON / f"{KERNEL}{suffix}.py"
         files[path] = (src / path).read_text(encoding="utf-8")
-    # Older images can lack the shared extract_slice compatibility wrapper.
+    # Older images may expose only one of the two slice helpers imported by V2.
     # Keep their other kernels on their original triton_utils module.
     utils = TRITON / "triton_utils.py"
-    if not (base / utils).is_file() or "extract_slice" not in (base / utils).read_text(encoding="utf-8"):
+    native_utils = (base / utils).read_text(encoding="utf-8") if (base / utils).is_file() else ""
+    if not all(op in native_utils for op in ("extract_slice", "insert_slice")):
         files[TRITON / "tqbmm_utils.py"] = (src / utils).read_text(encoding="utf-8")
         v2 = TRITON / f"{KERNEL}_v2.py"
         files[v2] = files[v2].replace(

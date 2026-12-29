@@ -651,3 +651,32 @@ cat "$RUN/timing/layout_comparison.csv"
 
 同一 seed 下比较两个 MBoff 候选以观察分组的影响，再比较两个 RWL2 候选以观察自动多缓冲的影响。
 以同轮 R 的 `probe_ms` 为性能基准。若要复现旧版溢出，单独运行 `--structure-cases WKN512RWL-on`。
+
+## R 的 64 KiB 权重面板实验
+
+`--r-split` 对照两种 X 面板宽度和三种 W 读取方式。所有候选都以 128×256 为输出分块，
+使用 K=512 的源码 dot 和常驻调度。N64 和 K64 表示沿哪个维度拆分权重，不是跨核 Split-K。
+
+| X 面板 | W 整块 128 KiB | W 沿 N 拆为 2×64 KiB | W 沿 K 拆为 2×64 KiB |
+| --- | --- | --- | --- |
+| 128×512，64 KiB | WKN512R-on | WKN512RN64-on | WKN512RK64-on |
+| 128×1024，128 KiB | WKN512RA512-on | WKN512RAN64-on | WKN512RAK64-on |
+
+- N64 直接读两块 128×512 的 NK 权重，共用 X，分别累加两块 128×128 的 INT32 输出并独立缩放写回。
+  不需要拼接 W，但源码 dot 和写回次数翻倍。
+- K64 预打包时保留 256 列、每行 256 个 K 元素。内核读两块 256×256，用 `insert_slice` 按 K 顺序
+  还原 256×512，再做一次完整 dot。这是诊断路径，注意检查额外的片上复制或中间结果落到 GM。
+- 对 T=8192、G=1、K=4096、N=1024，单个输出块共读 X 512 KiB、W 1024 KiB，
+  全部 256 块的逻辑输入量仍为 384 MiB。比较同一行的基线可以排除 X 读取粒度变化。
+  `results.json` 的 `layout_abcd.predicted_probe` 记录源码请求和 dot 形状，不能代替物理指令计数。
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-R-split.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --r-split --device npu:0 --tokens 8192 --seeds 0 1 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+cat "$RUN/timing/layout_comparison.csv"
+```
+
+计时不含预打包和动态量化。仿真时检查 W 的 `process_bytes` 是否为 65536、
+MMAD 的连续发射次数和 MTE1→Cube 的等待时间。实际 L0 分块由编译器决定。

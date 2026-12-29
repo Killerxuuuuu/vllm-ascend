@@ -33,16 +33,16 @@ def project(self, o_proj_input):
 """
 
 
-@pytest.mark.parametrize("has_extract_slice", [False, True])
-def test_stage_preserves_native_and_freezes_copy(tmp_path, monkeypatch, has_extract_slice):
+@pytest.mark.parametrize("helpers", [(), ("extract_slice",), ("extract_slice", "insert_slice")])
+def test_stage_preserves_native_and_freezes_copy(tmp_path, monkeypatch, helpers):
     native = tmp_path / "native"
     base = native / "vllm_ascend"
     for folder in (DSA.parent, CP.parent, "models", "ops/triton"):
         (base / folder).mkdir(parents=True, exist_ok=True)
     (base / "models/deepseek_v4.py").touch()
     (base / "vllm_ascend_C.so").write_bytes(b"extension")
-    if has_extract_slice:
-        (base / "ops/triton/triton_utils.py").write_text("extract_slice = object()")
+    if helpers:
+        (base / "ops/triton/triton_utils.py").write_text("\n".join(f"{op} = object()" for op in helpers))
     (base / DSA).write_text(PROJECTION + PROJECTION.replace("def project", "def otp"))
     (base / CP).write_text(PROJECTION)
     (base / LINEAR).write_text(NATIVE_LINEAR)
@@ -59,8 +59,9 @@ def test_stage_preserves_native_and_freezes_copy(tmp_path, monkeypatch, has_extr
     assert "owner._get_batched_wo_a" not in helper
     assert "TQBMM WKN512R launched T=8192 layer=0" in helper
     v2 = (package / "ops/triton/transpose_quant_batch_matmul_v2.py").read_text(encoding="utf-8")
-    assert ("triton.tqbmm_utils import extract_slice" in v2) == (not has_extract_slice)
-    assert (package / "ops/triton/tqbmm_utils.py").exists() == (not has_extract_slice)
+    use_compat = len(helpers) < 2
+    assert ("triton.tqbmm_utils import extract_slice, insert_slice" in v2) == use_compat
+    assert (package / "ops/triton/tqbmm_utils.py").exists() == use_compat
     compile(PREFLIGHT, "<preflight>", "exec")
     env = {}
     exec((package / "envs.py").read_text(), env)
