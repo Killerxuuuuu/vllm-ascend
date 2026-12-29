@@ -1,5 +1,32 @@
 # 整网 Wo_a 瓶颈诊断：短采集与 CPU/NPU 关联
 
+## 0731 专用镜像：A 和 WKN512R-S2（TP8、DP1）
+
+用下面的专用入口替代后面的旧版 V1 流程。在已跑通的 S2 服务副本中执行，保留其中的
+`compare_tqbmm_service.py` 和原生插件。先停止原压测服务，确认端口和 0–7 卡空闲。
+
+```bash
+cd /home/xusiyuan/tqbmm-0731-s2-01
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-profile-0731.XXXXXX)
+echo "$RUN"
+/usr/local/python3.12.13/bin/python -u /home/xusiyuan/vllm-ascend/profile_tqbmm_0731.py \
+  --base-study /home/xusiyuan/tqbmm-service-s2-8card-01 --output "$RUN"
+```
+
+脚本复用原计划和真实权重，依次启动 A、S2，各用 8192 入 / 16 出冒烟预热，只采集同一条
+8192 入 / 1 出请求。等待导出和当前服务退出后再拉下一组。不要手工重复 start/stop。
+保留 `$RUN`，用相同输出目录重试时跳过已完成的采集；只重读报表追加 `--analyze-only`。
+各组目录包含 `server.log`、`capture.json` 和 `trace/`。冒烟和正式请求的 layer-0 标记分开计数。
+
+`summary-*.csv` 按设备报出 A 的输入形状匹配候选和 S2 的 persistent 内核。
+次数与模型层数一致不是逐层归因。缺形状或次数异常时不要据此计算加速比。
+`nearby-*.csv` 记录同流前两个任务及后一个任务，用于定位动态量化、布局转换和 stack；
+相邻不代表属于同一个算子。设备任务耗时不能跨 rank 累加，也不能当成 TTFT。
+
+## 旧版 V1 整网诊断
+
 入口：`diagnose_tqbmm_service.py`。离线分析模块：`tools/dsv4_a3_wo/service_trace_analysis.py`。
 
 本轮只诊断，不修改 kernel、tile、Prepared 路由、Graph 策略或原有的 `compare_tqbmm_service.py`。唯一生产侧改动是 profiler 封装透传已有的 `torch_profiler_record_shapes` 选项；默认仍为 False，普通服务行为不变，不需要重编 C++。
