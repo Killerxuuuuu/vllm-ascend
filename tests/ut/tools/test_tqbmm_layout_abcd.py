@@ -307,6 +307,128 @@ def test_r_split_sweep_and_profile(tmp_path, capsys):
         runner.parse_args([*args, "--r-lookahead"])
 
 
+def test_r_sync_isolated_workers_and_profile(tmp_path, capsys):
+    base = ["--output", str(tmp_path), "--quant-model", ".", "--timing-mode", "graph", "--dump-sync-ir"]
+    runner.main([*base, "--r-sync", "--dry-run"])
+    workers = [runner.parse_args(c[3:]) for c in json.loads(capsys.readouterr().out)["commands"]]
+    cases = ["WKN512R-on", "WKN512R-S1-on", "WKN512R-S2-on", "WKN512R-S3-on"]
+    assert [(w.structure_cases, w.tokens, w.seeds) for w in workers] == [
+        ([name], [8192], [seed]) for name in cases for seed in (0, 1)
+    ]
+    assert all(w.dump_sync_ir and w.macro_bind_off and w.num_stages == 2 for w in workers)
+    args = runner.parse_args([*base, "--r-sync", "--profile-metric", "PipeUtilization"])
+    assert args.structure_cases == ["B", "I", *cases]
+    for case in args.structure_cases:
+        worker = runner.parse_args(runner.worker_command(args, 8192, 0, case)[3:])
+        assert worker.dump_sync_ir == (case in cases)
+    for extra in ([], ["--structure-cases", "PK"], ["--r-sync", "--r-supply"], ["--r-sync", "--worker"]):
+        with pytest.raises(SystemExit):
+            runner.parse_args([*base, *extra])
+
+
+@pytest.mark.parametrize("case,intra,cross", [
+    ("WKN512R-on", "default", "default"),
+    ("WKN512R-S1-on", "False", "True"),
+    ("WKN512R-S2-on", "False", "False"),
+    ("WKN512R-S3-on", "True", "False"),
+])
+def test_r_sync_real_command_and_event_capture(tmp_path, monkeypatch, case, intra, cross):
+    args = runner.parse_args([
+        "--output", str(tmp_path), "--quant-model", ".", "--structure-cases", case,
+        "--worker", "--tokens", "8192", "--seeds", "0", "--dump-sync-ir",
+    ])
+    sync_pass = "hivm-inject-sync" if intra == "False" else "hivm-graph-sync-solver"
+    dump = (
+        f"// -----// IR Dump After Sync ({sync_pass}) //----- //\n"
+        "func.func @test_mix_aic() {\n"
+        "  %c = arith.constant -1 : i64\n"
+        "  %c0 = arith.constant 0 : i64\n"
+        "  %c1 = arith.constant 1 : i64\n"
+        "  hivm.hir.mmadL1 sync_related_args(%a, %b, %f, %g, %k, %c0, %c1)\n"
+        "  hivm.hir.mmadL1 sync_related_args(%a, %b, %f, %g, %k, %c, %c)\n}\n"
+        "func.func @another() {\n"
+        "  hivm.hir.mmadL1 sync_related_args(%a, %b, %f, %g, %k, %c, %c)\n}\n"
+    )
+    compile_run = Mock(return_value=runner.subprocess.CompletedProcess([], 0, stdout=b"", stderr=dump.encode()))
+    monkeypatch.setattr(runner.subprocess, "run", compile_run)
+    ir = tmp_path / "kernel.mlir"
+
+    def fake_worker(args):
+        for suffix in ("", "_probe_persistent"):
+            ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")
+            runner.subprocess.run(args=["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=True"])
+        return {}
+
+    monkeypatch.setattr(runner, "worker", fake_worker)
+    report = runner.bindoff_worker(args)
+    control, probe = report["structure_compiles"]
+    assert control == ["bishengir-compile", str(ir), "--enable-auto-bind-sub-block=False"]
+    assert probe == compile_run.call_args.kwargs["args"]
+    assert "--enable-auto-bind-sub-block=True" in probe
+    assert f"--bishengir-print-ir-after={sync_pass}" in probe
+    assert [arg for arg in probe if arg.startswith(runner.R_SYNC_FLAGS)] == (
+        [] if intra == "default" else [f"{runner.R_SYNC_FLAGS[1]}={cross}", f"{runner.R_SYNC_FLAGS[0]}={intra}"]
+    )
+    info, = report["sync_ir"]
+    assert (info["intra_gss"], info["cross_gss"], info["observed_pass"]) == (intra, cross, sync_pass)
+    assert info["event_pairs"] == "0/1;-1/-1;%c/%c" and info["mmad_sites"] == 3
+    path = tmp_path / info["dump"]
+    assert path.read_text(encoding="utf-8").strip() == dump.strip()
+    assert json.loads(path.with_suffix(".json").read_text())["command"] == probe
+
+
+def test_sync_solver_overrides_are_local_and_unambiguous():
+    name = "_transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent"
+    flags = [f"{flag}=True" for flag in runner.R_SYNC_FLAGS]
+    cmd = ["bishengir-compile", *flags, "--enable-auto-multi-buffer=True"]
+    assert runner.r_sync_command(cmd, "WKN512R-on", name, False) == cmd
+    result = runner.r_sync_command(cmd, "WKN512R-S2-on", name, False)
+    assert not set(flags).intersection(result)
+    assert all(result.count(f"{flag}=False") == 1 for flag in runner.R_SYNC_FLAGS)
+    assert result[-1] == cmd[-1]
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        runner.r_sync_command([*cmd, flags[0]], "WKN512R-S1-on", name, False)
+    with pytest.raises(RuntimeError, match="persistent"):
+        runner.r_sync_command(cmd, "WKN512R-S1-on", "unrelated", False)
+
+
+def test_r_sync_summary_pairs_seed_and_mode_and_retains_missing_baseline(tmp_path, monkeypatch):
+    out = tmp_path / "sweep"
+
+    def run(command, *unused):
+        args = runner.parse_args(command[3:])
+        case, = args.structure_cases
+        seed, = args.seeds
+        if case == "WKN512R-on" and seed == 1:
+            raise runner.WorkerFailure("failed baseline", "worker_error")
+        timings = {}
+        for mode, r in (("graph", 0.62), ("eager", 0.70)):
+            times = {"composition": 0.67, "native_prepacked": 0.58, runner.L0_QUAD_CASE: 0.98}
+            times[case] = r if case == "WKN512R-on" else 0.60
+            timings[mode] = {"prequantized": {"median_ms": times}}
+        return {
+            "T": 8192, "seed": seed, "timings": timings,
+            "layout_abcd": {"target": case, "probe": case, "probe_dtype": "bfloat16"},
+            "sync_ir": [{"probe": case, "seed": seed, "event_pairs": "0/1"}],
+        }
+
+    monkeypatch.setattr(runner, "run_worker", run)
+    with pytest.raises(SystemExit, match="Some structure probes failed"):
+        runner.main(["--output", str(out), "--quant-model", ".", "--r-sync", "--dump-sync-ir"])
+    with (out / "layout_comparison.csv").open(encoding="utf-8") as handle:
+        rows = [row for row in csv.DictReader(handle) if row["probe"] == "WKN512R-S1-on"]
+    assert len(rows) == 4
+    for row in rows:
+        if row["seed"] == "1":
+            assert not row["R_ms"] and not row["R_over_probe"] and not row["probe_minus_R_us"]
+        else:
+            r = 0.62 if row["mode"] == "graph" else 0.70
+            assert float(row["R_over_probe"]) == pytest.approx(r / 0.60)
+            assert float(row["probe_minus_R_us"]) == pytest.approx((0.60 - r) * 1000)
+    with (out / "sync_ir.csv").open(encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 7
+
+
 @pytest.mark.parametrize("ak", [512, 1024])
 @pytest.mark.parametrize("wn,wk", [(128, 512), (256, 256)])
 def test_r_split_source_cost(ak, wn, wk):
@@ -320,7 +442,9 @@ def test_r_split_source_cost(ak, wn, wk):
 
 @pytest.mark.parametrize("flags", [[], ["--enable-auto-multi-buffer=True"] * 2])
 def test_r_lookahead_requires_unambiguous_compiler_flag(tmp_path, monkeypatch, flags):
-    args = runner.parse_args(["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "WKN512RWL-MBoff-on"])
+    args = runner.parse_args(
+        ["--output", str(tmp_path), "--quant-model", ".", "--structure-cases", "WKN512RWL-MBoff-on"]
+    )
     ir = tmp_path / "kernel.mlir"
     ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply", encoding="utf-8")
 
@@ -373,6 +497,8 @@ def test_structure_isolates_auto_binding_and_raw_metrics(tmp_path, monkeypatch, 
 
     def fake_worker(args):
         probe_suffix = "_probe_r_supply" if case in runner.R_LOOKAHEAD_CASES else "_probe"
+        if case in runner.R_SYNC_CASES:
+            probe_suffix = "_probe_persistent"
         for suffix in ([""] if case == "P0" else ["", probe_suffix]):
             ir = tmp_path / "kernel.mlir"
             ir.write_text("_transpose_quant_batch_matmul_v2_kernel_macro" + suffix, encoding="utf-8")

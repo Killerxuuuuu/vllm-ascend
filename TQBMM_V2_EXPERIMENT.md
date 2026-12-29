@@ -680,3 +680,35 @@ cat "$RUN/timing/layout_comparison.csv"
 
 计时不含预打包和动态量化。仿真时检查 W 的 `process_bytes` 是否为 65536、
 MMAD 的连续发射次数和 MTE1→Cube 的等待时间。实际 L0 分块由编译器决定。
+
+## R 的核内与跨核同步对照
+
+`--r-sync` 复用同一个 WKN512R 内核（128×256×512、stages=2、自动子块绑定开启）。
+只在实验 worker 内改变 R 的 BiShengIR 参数。不修改已安装的编译器、服务路径或 A/B/I 对照。
+False 表示使用另一种同步生成算法，不是关闭同步保护。
+
+| probe | 核内 GraphSyncSolver | 跨核 GSS |
+| --- | --- | --- |
+| WKN512R-on | 保留默认 | 保留默认 |
+| WKN512R-S1-on | False | True |
+| WKN512R-S2-on | False | False |
+| WKN512R-S3-on | True | False |
+
+```bash
+RUN=$(mktemp -d /home/xusiyuan/tqbmm-R-sync.XXXXXX)
+python -u benchmark_tqbmm_v2.py --quant-model "$QUANT_MODEL" --output "$RUN/timing" \
+  --r-sync --dump-sync-ir --device npu:0 --tokens 8192 --seeds 0 1 --timing-mode graph \
+  --warmup 20 --iterations 60 --repeats 5 --graph-batch-size 4 --timeout 300
+cat "$RUN/timing/layout_comparison.csv"
+cat "$RUN/timing/sync_ir.csv"
+```
+
+- `probe_minus_R_us` 是候选减去相同 T、seed、模式的 R 耗时，负值表示更快。
+  R 失败则对应列留空。先检查 A/B 的稳定性，再比较两个 seed。
+- `--dump-sync-ir` 在首次 JIT 保存同步 pass 后的 IR 和实际命令到 `sync_ir/`，不在计时循环内。
+  `sync_ir.csv` 汇总成功 worker 的核内 pass 和 MmadL1 最后两个同步参数。
+  `-1/-1` 表示模板自行管理两个反向事件；两个非负 ID 表示外部传入事件。
+  未解析的值保留 SSA 名，没采到则标记 `not_observed`。静态事件不代表实际等待时长。
+- 若只复测 S1，可用 `--structure-cases WKN512R-S1-on` 替换 `--r-sync`，使用新输出目录。
+  采集 PMU 可单独用 `--profile-targets B WKN512R-on WKN512R-S1-on --profile-metric PipeUtilization`。
+  若编译器不支持打印 IR，可去掉 `--dump-sync-ir`。超时或设备错误会终止后续任务，已完成的结果保留。

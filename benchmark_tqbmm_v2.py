@@ -8,12 +8,14 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
+from types import MappingProxyType
 from unittest.mock import patch
 
 from tools.dsv4_a3_wo.runtime_options import internal_format_enabled
@@ -36,10 +38,19 @@ R_SWEEP = (
 R_SUPPLY_CASES = ("WKN512RW-on", "WKN512RWL-on", "WKN512RA-on", "WKN512RAW-on", "WKN512RA512-on")
 R_LOOKAHEAD_CASES = ("WKN512RWL-MBoff-on", "WKN512RWL2-on", "WKN512RWL2-MBoff-on")
 R_SPLIT_CASES = ("WKN512RN64-on", "WKN512RAN64-on", "WKN512RK64-on", "WKN512RAK64-on")
+# Keep the part before '-' identical: all four cases bind the same R kernel.
+R_SYNC_FLAGS = ("--enable-hivm-graph-sync-solver", "--enable-hivm-cross-core-gss")
+R_SYNC_CASES = MappingProxyType({
+    "WKN512R-on": (None, None),  # preserve the installed compiler defaults
+    "WKN512R-S1-on": (False, True),
+    "WKN512R-S2-on": (False, False),
+    "WKN512R-S3-on": (True, False),
+})
 STRUCTURE_CASES = (
     *RAW_CASES, "K", "N-off", "KN-off", "N-on", "KN-on", "KNG-on", "KNS-on", "KNGS-on",
     "AN-on", "AKN-on", "WKN256-on", "WKN512-on",
     *R_SWEEP, *R_SUPPLY_CASES, *R_LOOKAHEAD_CASES, *R_SPLIT_CASES,
+    *(case for case in R_SYNC_CASES if case not in R_SWEEP),
     "WKN512R2-on", "WKN512F-on", "WKN512V-on", "WKN512FV-on",
 )
 PROFILE_CONTROLS = ("B", "I")
@@ -99,6 +110,14 @@ def parse_args(argv=None):
         "--r-split", action="store_true",
         help="R and RA512 vs two 64 KiB W loads split along N or K, keeping dot K=512.",
     )
+    sweeps.add_argument(
+        "--r-sync", action="store_true",
+        help="Compare unchanged R against S1 (intra-core InjectSync), S2 (both legacy), S3 (legacy cross-core).",
+    )
+    parser.add_argument(
+        "--dump-sync-ir", action="store_true",
+        help="Save post-sync BiShengIR and MmadL1 events for R/S1/S2/S3 only, outside timing.",
+    )
     parser.add_argument(
         "--structure-cases", nargs="+", choices=STRUCTURE_CASES,
         help="A/B/I + probe. P* raw INT32. Wide 512: R persistent, R2 paired, F prefetch, V delayed store, FV both.",
@@ -147,11 +166,13 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.r_sweep or args.r_supply or args.r_lookahead or args.r_split:
+    if args.r_sweep or args.r_supply or args.r_lookahead or args.r_split or args.r_sync:
         if args.structure_cases or args.profile_targets or args.worker:
             parser.error("R sweeps replace --structure-cases and --profile-targets in the parent")
         if args.r_sweep:
             args.structure_cases = list(R_SWEEP)
+        elif args.r_sync:
+            args.structure_cases = list(R_SYNC_CASES)
         elif args.r_split:
             args.structure_cases = ["WKN512R-on", "WKN512RA512-on", *R_SPLIT_CASES]
         else:
@@ -167,6 +188,11 @@ def parse_args(argv=None):
         # A profiler stop can hang on the second capture in the same process.
         # Each T/seed gets independent B and I controls, not one pair per probe.
         args.structure_cases = [*PROFILE_CONTROLS, *args.structure_cases]
+    if args.dump_sync_ir and (
+        not args.structure_cases or not set(args.structure_cases).intersection(R_SYNC_CASES)
+        or set(args.structure_cases).difference(R_SYNC_CASES, PROFILE_CONTROLS)
+    ):
+        parser.error("--dump-sync-ir requires --r-sync or R/S1/S2/S3 structure targets")
     if any(case.startswith("WKN512RS") for case in args.structure_cases or ()):
         if args.tokens and set(args.tokens) != {R_SWEEP_TOKENS}:
             parser.error("WKN512RS variants require --tokens 8192")
@@ -287,7 +313,10 @@ def worker_command(args, tokens, seed, structure_case=None):
         command.append("--check-only")
     if args.structure_cases:
         option = "--profile-targets" if args.profile_metric else "--structure-cases"
-        command.extend([option, structure_case or args.structure_cases[0]])
+        case = structure_case or args.structure_cases[0]
+        command.extend([option, case])
+        if args.dump_sync_ir and case in R_SYNC_CASES:
+            command.append("--dump-sync-ir")
     elif args.l0_panel_ab:
         command.append("--l0-panel-ab")
         if args.l0_quad:
@@ -837,6 +866,13 @@ def layout_comparisons(report):
             target = report["layout_abcd"]["target"]
             duration = domains["raw_int32" if raw else "prequantized"]["median_ms"][target]
             a, b, i = ms["composition"], ms["native_prepacked"], ms[L0_QUAD_CASE]
+            comparison = {}
+            if "r_baseline_ms" in report:
+                r = report["r_baseline_ms"].get(mode)
+                comparison = {
+                    "R_ms": r, "R_over_probe": r / duration if r is not None else None,
+                    "probe_minus_R_us": (duration - r) * 1000 if r is not None else None,
+                }
             yield {
                 "T": report["T"], "seed": report["seed"], "mode": mode, "probe": probe,
                 "dtype": report["layout_abcd"]["probe_dtype"], "A_ms": a, "B_ms": b, "I_ms": i,
@@ -844,6 +880,7 @@ def layout_comparisons(report):
                 "A_over_probe": None if raw else a / duration,
                 "probe_over_B": None if raw else duration / b,
                 "probe_minus_B_us": None if raw else (duration - b) * 1000,
+                **comparison,
             }
             continue
         if L0_PAIR_CASE in ms:
@@ -907,14 +944,85 @@ def layout_comparisons(report):
         }
 
 
+def r_sync_command(cmd, probe, source, dump_ir):
+    """Override the two solvers independently; Triton's sync_solver couples them."""
+    if "_transpose_quant_batch_matmul_v2_kernel_macro_probe_persistent" not in source:
+        raise RuntimeError(f"{probe}: expected R persistent kernel")
+    cmd = list(cmd)
+    for option, value in zip(R_SYNC_FLAGS, R_SYNC_CASES[probe]):
+        matches = [arg for arg in cmd if str(arg).partition("=")[0] == option]
+        if len(matches) > 1 or (matches and str(matches[0]).partition("=")[2].lower() not in ("true", "false")):
+            raise RuntimeError(f"{probe}: ambiguous {option}: {matches}")
+        if value is not None:
+            if matches:
+                cmd.remove(matches[0])
+            cmd.insert(1, f"{option}={value}")
+    if dump_ir:
+        # BiShengIR only whitelists selected passes for printing. Print the
+        # intra-core pass, not the earlier cross-core pass before kernel split.
+        inject = any(str(arg).lower() == R_SYNC_FLAGS[0] + "=false" for arg in cmd)
+        sync_pass = "hivm-inject-sync" if inject else "hivm-graph-sync-solver"
+        prefix = "--bishengir-print-ir-after="
+        cmd = [arg for arg in cmd if not str(arg).startswith(prefix)]
+        cmd.insert(1, prefix + sync_pass)
+    return cmd
+
+
+def sync_event_pairs(text):
+    """Resolve MmadL1's two M -> MTE1 event operands within each function."""
+    constants = {}
+    pairs = []
+    for line in text.splitlines():
+        if "func.func " in line or "IR Dump After" in line:
+            constants.clear()
+        if "arith.constant" in line:
+            match = re.search(r"(%[\w$.-]+)\s*=\s*arith\.constant\s+(-?\d+)\s*:\s*i64\b", line)
+            if match:
+                constants[match[1]] = match[2]
+        if "mmadL1" not in line:
+            continue
+        match = re.search(r"\bmmadL1\s+sync_related_args\(([^)]*)\)", line)
+        if match:
+            args = [arg.strip() for arg in match[1].split(",")]
+            if len(args) == 7:
+                # Leave dynamic or unknown SSA values visible, never infer an ID from the name.
+                pairs.append("/".join(constants.get(arg, arg) for arg in args[-2:]))
+    return pairs
+
+
+def record_sync_ir(args, probe, cmd, result, index):
+    """Persist the actual JIT dump before launch, even if the kernel later fails."""
+    directory = args.output / "sync_ir" / probe / f"T{args.tokens[0]}-seed{args.seeds[0]}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"compile-{index:02}.txt"
+    streams = (result.stderr, result.stdout)
+    text = "\n".join(s.decode("utf-8", errors="replace") if isinstance(s, bytes) else s or "" for s in streams)
+    path.write_text(text, encoding="utf-8")
+    pairs = sync_event_pairs(text)
+    passes = re.findall(r"IR Dump After [^\n]*?\((hivm-(?:graph-sync-solver|inject-sync))\)", text)
+    info = {
+        "T": args.tokens[0], "seed": args.seeds[0], "probe": probe,
+        "intra_gss": next((s.split("=")[1] for s in cmd if str(s).startswith(R_SYNC_FLAGS[0] + "=")), "default"),
+        "cross_gss": next((s.split("=")[1] for s in cmd if str(s).startswith(R_SYNC_FLAGS[1] + "=")), "default"),
+        "observed_pass": ";".join(dict.fromkeys(passes)) or "not_observed",
+        "mmad_sites": len(pairs), "event_pairs": ";".join(dict.fromkeys(pairs)) or "not_observed",
+        "dump": str(path.relative_to(args.output)),
+    }
+    write_json(path.with_suffix(".json"), {**info, "command": list(map(str, cmd)), "returncode": result.returncode})
+    print("[sync IR]", json.dumps(info), flush=True)
+    return info
+
+
 def bindoff_worker(args):
-    """Keep I bind-off. MBoff changes only the supply probe, not the controls."""
+    """Keep I bind-off. Supply and synchronization experiments affect only the selected probe."""
     original = subprocess.run
     calls = []
+    sync_ir = []
     seen = set()
     probe = args.structure_cases[0] if args.structure_cases else None
 
     def run(*pos, **kw):
+        capture = False
         cmd = pos[0] if pos else kw.get("args")
         if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name == "bishengir-compile":
             ir = [Path(s) for s in cmd if str(s).endswith(".mlir")]
@@ -928,6 +1036,11 @@ def bindoff_worker(args):
                 if not any(str(s).startswith(prefix) for s in cmd) and not (is_probe and probe in RAW_CASES):
                     raise RuntimeError("Missing macro sub-block compiler flag")
                 cmd = [prefix + str(enabled) if str(s).startswith(prefix) else s for s in cmd]
+                if is_probe and probe in R_SYNC_CASES and (args.dump_sync_ir or probe != "WKN512R-on"):
+                    capture = args.dump_sync_ir
+                    cmd = r_sync_command(cmd, probe, source, capture)
+                    flags = [str(s) for s in cmd if str(s).startswith(R_SYNC_FLAGS)]
+                    print(f"[macro JIT] {probe}: {flags or 'default solvers'}", flush=True)
                 if is_probe and probe in R_LOOKAHEAD_CASES:
                     if "_transpose_quant_batch_matmul_v2_kernel_macro_probe_r_supply" not in source:
                         raise RuntimeError("Expected R lookahead supply kernel")
@@ -944,7 +1057,15 @@ def bindoff_worker(args):
                     pos = (cmd, *pos[1:])
                 else:
                     kw["args"] = cmd
-        return original(*pos, **kw)
+        if not capture:
+            return original(*pos, **kw)
+        try:
+            result = original(*pos, **kw)
+        except subprocess.CalledProcessError as exc:
+            record_sync_ir(args, probe, cmd, exc, len(sync_ir))
+            raise
+        sync_ir.append(record_sync_ir(args, probe, cmd, result, len(sync_ir)))
+        return result
 
     # A default-cache hit would bypass the hook and invalidate this comparison.
     with (
@@ -958,6 +1079,8 @@ def bindoff_worker(args):
     if probe and probe not in (*PROFILE_CONTROLS, "P0") and "probe" not in seen:
         raise RuntimeError("No structure probe compilation observed")
     report["structure_compiles" if probe else "macro_bindoff_compiles"] = calls
+    if sync_ir:
+        report["sync_ir"] = sync_ir
     return report
 
 
@@ -999,6 +1122,7 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "logs").mkdir()
     payload = {"run_status": "running", "commands": commands, "source_sha256": source_hashes(), "reports": []}
+    r_baselines = {}
     write_json(args.output / "results.json", payload)
     try:
         for index, command in enumerate(commands):
@@ -1021,14 +1145,22 @@ def main(argv=None):
                 if exc.kind in ("device_error", "timeout"):
                     raise
                 continue
+            if args.r_sync and report["timings"]:
+                # The sweep runs R first. Never substitute a different seed if R failed.
+                key = (report["T"], report["seed"])
+                if report["layout_abcd"]["probe"] == "WKN512R-on":
+                    r_baselines[key] = {row["mode"]: row["probe_ms"] for row in layout_comparisons(report)}
+                report["r_baseline_ms"] = r_baselines.get(key, {})
             payload["reports"].append(report)
             if args.structure_cases:
                 for row in layout_comparisons(report):
                     print("RESULT", json.dumps(row, allow_nan=False), flush=True)
             write_json(args.output / "results.json", payload)
+            if report.get("sync_ir"):
+                write_summary(args.output / "sync_ir.csv", payload["reports"], lambda item: item.get("sync_ir", []))
             if args.profile_metric and args.structure_cases:
                 write_summary(args.output / "profile_summary.csv", payload["reports"], structure_profile_rows)
-            elif (args.r_supply or args.r_lookahead or args.r_split) and not args.check_only:
+            elif (args.r_supply or args.r_lookahead or args.r_split or args.r_sync) and not args.check_only:
                 # Keep the completed R controls even if a later compilation hangs.
                 write_summary(args.output / "layout_comparison.csv", payload["reports"], layout_comparisons)
         if not args.profile_metric:
